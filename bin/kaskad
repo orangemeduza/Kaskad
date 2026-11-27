@@ -1,0 +1,293 @@
+#!/bin/bash
+set -uo pipefail
+
+# Определяем корневую директорию проекта даже при вызове через симлинк /usr/local/bin/kaskad
+_resolve_kaskad_home() {
+    local src="${BASH_SOURCE[0]}"
+    while [[ -L "$src" ]]; do
+        local dir
+        dir=$(cd -P "$(dirname "$src")" && pwd)
+        src=$(readlink "$src")
+        [[ "$src" != /* ]] && src="${dir}/${src}"
+    done
+    local bin_dir
+    bin_dir=$(cd -P "$(dirname "$src")" && pwd)
+    cd -P "${bin_dir}/.." && pwd
+}
+
+export KASKAD_HOME="${KASKAD_HOME:-$(_resolve_kaskad_home)}"
+
+# shellcheck source=../lib/common.sh
+source "${KASKAD_HOME}/lib/common.sh"
+# shellcheck source=../lib/sys.sh
+source "${KASKAD_HOME}/lib/sys.sh"
+# shellcheck source=../lib/ufw.sh
+source "${KASKAD_HOME}/lib/ufw.sh"
+# shellcheck source=../lib/bridge.sh
+source "${KASKAD_HOME}/lib/bridge.sh"
+# shellcheck source=../lib/vpn.sh
+source "${KASKAD_HOME}/lib/vpn.sh"
+# shellcheck source=../lib/routing.sh
+source "${KASKAD_HOME}/lib/routing.sh"
+# shellcheck source=../lib/bot.sh
+source "${KASKAD_HOME}/lib/bot.sh"
+# shellcheck source=../lib/migrate.sh
+source "${KASKAD_HOME}/lib/migrate.sh"
+
+kaskad_print_help() {
+    cat <<EOF
+Kaskad — универсальная платформа: Каскадный мост + AmneziaWG UI + Telegram-бот + Миграция
+
+Запуск интерактивного меню:
+  kaskad
+
+Основные CLI-команды (поэтапный запуск и перенастройка):
+  kaskad status                                  Сводка состояния всех модулей на сервере
+  kaskad bbr                                     Включить IP Forwarding + Google BBR
+
+  # 1. Каскадный мост (промежуточный сервер)
+  kaskad bridge                                  Интерактивное меню моста
+  kaskad bridge list                             Список правил iptables DNAT и socat IPv6
+  kaskad bridge add <udp|tcp> <in> <ip4> [out]   Добавить/обновить правило iptables DNAT
+  kaskad bridge add-ipv6 <udp|tcp> <in> <ip6> [out]  Добавить/обновить socat relay IPv4->IPv6
+  kaskad bridge del <udp|tcp> <in_port>          Удалить переадресацию с порта
+  kaskad bridge flush [--yes]                    Сбросить все правила iptables
+
+  # 2. VPN-узел AmneziaWG Web UI
+  kaskad vpn                                     Интерактивное меню VPN
+  kaskad vpn install [флаги]                     Установить или перенастроить VPN
+      --udp-ports <54844,51820>
+      --web-mode <public|local|caddy>
+      --web-port <54845>
+      --domain <panel.example.com>
+      --user <admin> --password <secret>
+  kaskad vpn status                              Статус, URL панели, логин/пароль и порты
+  kaskad vpn restart | stop | logs [N]           Управление контейнером VPN
+  kaskad vpn backup [-o /root] [-p pass]         Создать AES-256 .zip бэкап
+  kaskad vpn restore <archive.zip> [-p pass]     Восстановить данные из .zip / .tar.gz бэкапа
+
+  # 3. Telegram-бот управления
+  kaskad bot                                     Интерактивное меню бота
+  kaskad bot install [флаги]                     Установить или перенастроить бота
+      --token <BOT_TOKEN> [--allowed-ids <id1,id2>]
+      [--local-panel | --panel-url <url> --panel-user <u> --panel-password <p>]
+      [--server-id <id>] [--endpoint <ip_or_ip:port>] [--backup-password <pass>]
+  kaskad bot allow <TELEGRAM_USER_ID>            Добавить администратора и перезапустить бота
+  kaskad bot endpoint <IP_OR_IP:PORT>            Сменить CLIENT_ENDPOINT (например адрес моста)
+  kaskad bot sync-server                         Подтянуть SERVER_ID из панели
+  kaskad bot status | restart | rebuild | stop | logs [N]
+
+  # 4. Фаервол UFW (+ защита портов Docker и каскадного моста)
+  kaskad ufw                                     Интерактивное меню фаервола UFW
+  kaskad ufw enable [--ssh-port <22>] [--yes]    Включить UFW + защиту DOCKER-USER и синхронизировать порты
+  kaskad ufw sync                                Синхронизировать правила с модулями Мост / VPN / Caddy / S-UI
+  kaskad ufw status                              Статус UFW, защиты Docker и нумерованный список правил
+  kaskad ufw allow <port>[/<tcp|udp>] [--host | --docker [cport]]  Открыть дополнительный порт
+  kaskad ufw del <port>[/<tcp|udp>]              Закрыть дополнительный порт
+  kaskad ufw disable [--yes]                     Выключить UFW и снять перехват DOCKER-USER
+
+  # 5. Маршрутизация трафика клиентов (S-UI / sing-box + Cloudflare WARP)
+  kaskad routing                                 Интерактивное меню маршрутизации (S-UI + WARP)
+  kaskad routing install [флаги]                 Установить/перенастроить S-UI, WARP и правила
+      --web-mode <local|public|caddy> [--web-port <2095>] [--domain <fqdn>]
+      [--user <admin>] [--password <secret>] [--warp-license <KEY>]
+      [--ai-proxy <vless://...|socks5://...>] [--reset-rules]
+  kaskad routing enable | disable                Включить / отключить заворот трафика клиентов VPN
+  kaskad routing set-proxy <URI|off>             Указать или убрать прокси для нейросетей (proxy-ai)
+  kaskad routing warp-regen [--license <KEY>]    Пересоздать аккаунт Cloudflare WARP / привязать WARP+
+  kaskad routing test | status | restart | stop | logs [N]
+
+  # 6. SSH-миграция и обновление
+  kaskad migrate                                 Мастер переноса VPN (+ бота и S-UI) на новый VPS по SSH
+  kaskad update                                  Обновить Kaskad из Git (сохраняя /etc/kaskad)
+EOF
+}
+
+kaskad_full_status() {
+    local pub_ip cc ipf
+    pub_ip=$(detect_public_ipv4)
+    cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
+    ipf=$(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo "0")
+
+    echo -e "${MAGENTA}=== Сводный статус сервера Kaskad ===${NC}"
+    echo -e "  Публичный IPv4 : ${CYAN}${pub_ip:-не определён}${NC}"
+    echo -e "  BBR / Forward  : congestion=${GREEN}${cc}${NC}, ip_forward=${GREEN}${ipf}${NC}"
+    echo ""
+    ufw_print_summary
+    echo ""
+    bridge_print_iptables_rules
+    echo ""
+    bridge_print_socat_relays
+    echo ""
+    vpn_print_summary
+    echo ""
+    routing_print_summary
+    echo ""
+    bot_print_summary
+}
+
+kaskad_turnkey_vpn_and_bot() {
+    clear
+    echo -e "${MAGENTA}╔══════════════════════════════════════════════════════════════╗${NC}"
+    echo -e "${MAGENTA}║      Быстрое развёртывание под ключ: VPN + Telegram-бот      ║${NC}"
+    echo -e "${MAGENTA}╚══════════════════════════════════════════════════════════════╝${NC}"
+    echo ""
+    log_info "Этап 1 из 2: Настройка и запуск AmneziaWG Web UI..."
+    sleep 1
+    KASKAD_NONINTERACTIVE=1 vpn_configure_interactive
+    ufw_prompt_enable_if_inactive "этого VPN-сервера"
+
+    echo ""
+    log_info "Этап 2 из 2: Настройка и запуск Telegram-бота..."
+    echo -e "${YELLOW}Совет:${NC} если вы ещё не создали сервер внутри веб-панели ($(vpn_panel_external_url)),"
+    echo -e "вы можете открыть её сейчас в браузере, создать сервер и продолжить."
+    pause_enter
+    bot_configure_interactive
+}
+
+kaskad_self_update() {
+    if [[ -d "${KASKAD_HOME}/.git" ]]; then
+        log_info "Обновляю репозиторий в ${KASKAD_HOME}..."
+        git -C "$KASKAD_HOME" fetch --all --prune
+        git -C "$KASKAD_HOME" reset --hard "@{u}" || git -C "$KASKAD_HOME" pull --ff-only
+        chmod +x "${KASKAD_HOME}/bin/kaskad" "${KASKAD_HOME}/install.sh"
+        ln -sf "${KASKAD_HOME}/bin/kaskad" /usr/local/bin/kaskad
+        log_ok "Код Kaskad обновлён (настройки в ${KASKAD_ETC} сохранены)."
+
+        if bot_is_installed && prompt_yes_no "Пересобрать контейнер Telegram-бота с обновлённым кодом?" "y"; then
+            bot_apply 1
+        fi
+    else
+        log_warn "${KASKAD_HOME} не является git-клоном (например, перенесён через SSH-миграцию)."
+        local repo_url="${KASKAD_REPO_URL:-https://github.com/orangemeduza/kascad.git}"
+        if prompt_yes_no "Подключить и обновить из ${repo_url}?" "y"; then
+            KASKAD_REPO_URL="$repo_url" bash "${KASKAD_HOME}/install.sh" --no-menu
+            if bot_is_installed && prompt_yes_no "Пересобрать контейнер Telegram-бота?" "y"; then
+                bot_apply 1
+            fi
+        fi
+    fi
+}
+
+kaskad_main_menu() {
+    while true; do
+        clear
+        local pub_ip bbr_badge bridge_badge vpn_badge bot_badge ufw_badge routing_badge
+        pub_ip=$(detect_public_ipv4)
+        local cc
+        cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "?")
+        [[ "$cc" == "bbr" ]] && bbr_badge="${GREEN}BBR ON${NC}" || bbr_badge="${YELLOW}${cc}${NC}"
+
+        bridge_badge=$(bridge_count_rules)
+        ufw_badge=$(ufw_short_badge)
+        routing_badge=$(routing_short_badge)
+
+        if vpn_is_installed; then
+            local vmode vudp
+            vmode=$(env_get "$VPN_ENV_FILE" "WEB_UI_MODE" "public")
+            vudp=$(env_get "$VPN_ENV_FILE" "AWG_UDP_PORTS" "54844")
+            if vpn_is_running; then
+                vpn_badge="${GREEN}running${NC} (${vmode}, UDP ${vudp})"
+            else
+                vpn_badge="${RED}stopped${NC} (${vmode})"
+            fi
+        else
+            vpn_badge="${YELLOW}не установлен${NC}"
+        fi
+
+        if bot_is_installed; then
+            if bot_is_running; then
+                bot_badge="${GREEN}running${NC}"
+            else
+                bot_badge="${RED}stopped${NC}"
+            fi
+        else
+            bot_badge="${YELLOW}не установлен${NC}"
+        fi
+
+        echo -e "${MAGENTA}╔══════════════════════════════════════════════════════════════╗${NC}"
+        echo -e "${MAGENTA}║      Kaskad — Каскад / AmneziaWG VPN / Telegram-бот          ║${NC}"
+        echo -e "${MAGENTA}╚══════════════════════════════════════════════════════════════╝${NC}"
+        echo -e "  IP: ${CYAN}${pub_ip:-?}${NC}  |  Сеть: ${bbr_badge}  |  UFW: ${ufw_badge}  |  Мост: ${CYAN}${bridge_badge}${NC}"
+        echo -e "  VPN: ${vpn_badge}  |  Роутинг: ${routing_badge}  |  TG-бот: ${bot_badge}"
+        echo -e "──────────────────────────────────────────────────────────────"
+        echo -e "  1) ${CYAN}Каскадный мост${NC} (iptables NAT IPv4 / socat IPv6)"
+        echo -e "  2) ${GREEN}VPN-сервер AmneziaWG UI${NC} (установка, порты, пароли, Caddy)"
+        echo -e "  3) ${CYAN}Telegram-бот управления${NC} (установка, админы, Endpoint)"
+        echo -e "  4) ${YELLOW}Бэкап, Восстановление (.zip) и SSH-миграция${NC}"
+        echo -e "  5) ${GREEN}Под ключ:${NC} развернуть VPN + Telegram-бота пошагово"
+        echo -e "  6) ${YELLOW}Фаервол UFW${NC} (защита портов хоста, Docker и моста)"
+        echo -e "  7) ${GREEN}Маршрутизация трафика S-UI + WARP${NC} (.ru -> WARP, ИИ -> прокси)"
+        echo -e "  8) Системные настройки (BBR / Forwarding) и полный статус"
+        echo -e "  9) Обновить Kaskad из Git"
+        echo -e "  0) Выход"
+        echo -e "──────────────────────────────────────────────────────────────"
+        local choice=""
+        read -rp "Ваш выбор: " choice
+
+        case "$choice" in
+            1) bridge_menu ;;
+            2) vpn_menu ;;
+            3) bot_menu ;;
+            4) migrate_menu ;;
+            5) kaskad_turnkey_vpn_and_bot ;;
+            6) ufw_menu ;;
+            7) routing_menu ;;
+            8)
+                clear
+                kaskad_full_status
+                echo ""
+                if prompt_yes_no "Открыть настройки ядра / BBR?" "n"; then
+                    show_system_tuning_menu
+                else
+                    pause_enter
+                fi
+                ;;
+            9) kaskad_self_update; pause_enter ;;
+            0) exit 0 ;;
+            *) ;;
+        esac
+    done
+}
+
+main() {
+    local cmd="${1:-}"
+    case "$cmd" in
+        -h|--help|help)
+            kaskad_print_help
+            exit 0
+            ;;
+    esac
+
+    check_root
+    check_os
+    ensure_kaskad_dirs
+
+    if [[ -z "$cmd" ]]; then
+        kaskad_main_menu
+        exit 0
+    fi
+
+    shift || true
+    case "$cmd" in
+        menu)          kaskad_main_menu ;;
+        status)        kaskad_full_status ;;
+        bbr|sys)       enable_forwarding_and_bbr; log_ok "IP Forwarding и Google BBR включены." ;;
+        ufw|firewall|fw) ufw_cli "$@" ;;
+        bridge)        bridge_cli "$@" ;;
+        vpn)           vpn_cli "$@" ;;
+        routing|route|sui|warp) routing_cli "$@" ;;
+        bot)           bot_cli "$@" ;;
+        migrate)       migrate_cli "$@" ;;
+        turnkey)       kaskad_turnkey_vpn_and_bot ;;
+        update)        kaskad_self_update ;;
+        *)
+            log_error "Неизвестная команда: ${cmd}"
+            echo ""
+            kaskad_print_help
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"

@@ -1,50 +1,39 @@
-# Kaskad
+# Kaskad — Платформа для VPN (AmneziaWG UI), Каскадных мостов, Маршрутизации S-UI + WARP, Telegram-бота и Миграции
 
-**Универсальный скрипт для настройки каскадных соединений, переадресации трафика (NAT) и ускорения сети на Linux.**
+Модульная платформа для **Ubuntu / Debian**, объединяющая в одном репозитории и единой CLI/TUI-команде `kaskad`:
 
-Создание «мостов» к VPN (AmneziaWG, WireGuard), прокси (VLESS, XRay) и мессенджерам (MTProto/TProxy) через iptables на промежуточном VPS.
+1. **Каскадный мост (`kaskad bridge`)** — переадресация трафика на промежуточном VPS: `iptables` DNAT (IPv4 → IPv4, одинаковые или разные порты) и `socat` systemd-релеи (IPv4 → IPv6) + включение **Google BBR**.
+2. **VPN-узел (`kaskad vpn`)** — автоматическое развёртывание и перенастройка `myceliummesh/amneziawg-ui` в Docker с кастомными UDP-портами, автоматическим SHA-256 хешированием пароля и тремя режимами публикации веб-панели:
+   - `public` — открытый кастомный TCP-порт `0.0.0.0:<PORT>`;
+   - `local` — закрытый порт `127.0.0.1:<PORT>` (для SSH-туннеля или своего Nginx);
+   - `caddy` — автоматический HTTPS (Let's Encrypt) по домену через контейнер `caddy:2-alpine`.
+3. **Маршрутизация трафика клиентов (`kaskad routing`)** — селективная маршрутизация выходного трафика VPN-клиентов на конечном сервере через веб-панель **S-UI (`alireza7/s-ui` на базе `sing-box`)** и нативный **Cloudflare WARP**:
+   - автоматическая генерация WireGuard-аккаунта Cloudflare WARP (с поддержкой ключей `WARP+`) без тяжёлого демона на хосте и без риска оборвать SSH;
+   - предзаполненные правила из коробки: сайты и подсети РФ (`.ru`, `.рф`, `geosite-category-ru`, `geoip-ru`) идут через **WARP**, нейросети (`ChatGPT`, `Claude`, `Gemini`, `Perplexity`, `Grok`, `DeepSeek`) — через указанный внешний прокси (`vless://`, `socks5://`, `http://`, `ss://`, `trojan://`, `hy2://`, `vmess://`), а весь остальной трафик — напрямую с IP VPS;
+   - удобное визуальное управление выходами и правилами в веб-интерфейсе **S-UI** (`local` / `public` / `caddy`), мгновенное включение/отключение без обрыва VPN-сессий и без перевыпуска клиентских `.conf`.
+4. **Telegram-бот управления (`kaskad bot`)** — встроенный бот (`services/tg-bot`) в общей Docker-сети с панелью (без проблем с hairpin NAT и сертификатами), с автопоиском `SERVER_ID`, выдачей QR / `.conf` / ссылок `vpn://`, подменой `CLIENT_ENDPOINT` (включая кастомный порт `IP:PORT` моста), мониторингом онлайна и отправкой зашифрованных **AES-256 `.zip` бэкапов** в Telegram.
+5. **Бэкап, Восстановление и SSH-миграция (`kaskad migrate`)** — перенос живого сервера (VPN + S-UI + Telegram-бот) на новый VPS по SSH (по паролю или ключу) за один запуск, а также восстановление узла напрямую из `.zip`-бэкапа.
+6. **Фаервол UFW с защитой Docker (`kaskad ufw`)** — работает как на **каскадном мосту** (с `iptables` DNAT и `socat`), так и на **конечном сервере с Docker**: внедряет фильтрацию цепочки `DOCKER-USER` в `/etc/ufw/after.rules` и `/etc/ufw/after6.rules`, закрывая опубликованные порты контейнеров от обхода UFW, автоматически определяет активные порты SSH и синхронизирует правила с модулями VPN, S-UI, Caddy и Bridge.
 
-Fork [anten-ka/kaskad](https://github.com/anten-ka/kaskad) (MIT), без рекламы и внешних ссылок автора.
-
-![Bash](https://img.shields.io/badge/Language-Bash-green)
-![System](https://img.shields.io/badge/OS-Ubuntu%20%7C%20Debian-orange)
-![License](https://img.shields.io/badge/License-MIT-blue)
-
----
-
-## Требования
-
-- VPS на **Ubuntu** или **Debian**
-- Запуск от **root**
-- Открытый входящий порт на этом сервере (и доступ к порту на зарубежном сервере)
-- IP и порт целевого (зарубежного) сервиса
+Все этапы **идемпотентны**: любой модуль можно запускать отдельно, перезапускать повторно для смены портов, паролей, доменов или прокси без потери данных клиентов. Все настройки хранятся в `/etc/kaskad/` (`chmod 600`).
 
 ---
 
-## Возможности
+## Быстрая установка на VPS
 
-* **Быстрый запуск:** после первой установки команда `kaskad` доступна из любой папки.
-* **High Speed Core:** **iptables (kernel NAT)** без лишних процессов.
-* **BBR:** включение **Google BBR** для TCP.
-* **Протоколы:** UDP (WG/AmneziaWG), TCP (VLESS, VMess, Reality), MTProto/TProxy.
-* **Кастомные правила:** разные порты входа и выхода (SSH, RDP и т.д.).
-* **Мульти-туннелирование:** несколько правил на разных портах.
-* **UFW:** открытие портов при активном firewall; сохранение правил (`netfilter-persistent`).
-* **socat relay (IPv4 → IPv6):** проброс трафика от IPv4-клиента на IPv6-сервер; управляется как `systemd`-сервис (автозапуск, перезапуск при сбое).
-
----
-
-## Установка
-
-Подключитесь к VPS под `root` и выполните:
+Под `root` на Ubuntu / Debian:
 
 ```bash
-wget -O install.sh https://raw.githubusercontent.com/orangemeduza/kascad/main/install.sh && chmod +x install.sh && ./install.sh
+curl -fsSL https://raw.githubusercontent.com/orangemeduza/kascad/main/install.sh -o install.sh && bash install.sh
 ```
 
-Либо склонируйте репозиторий и запустите локально: `chmod +x install.sh && ./install.sh`.
+Либо из локального клона репозитория:
 
-### Последующие запуски
+```bash
+chmod +x install.sh && ./install.sh
+```
+
+После установки в системе глобально доступна команда:
 
 ```bash
 kaskad
@@ -52,47 +41,154 @@ kaskad
 
 ---
 
-## Инструкция: как настроить каскад
+## Типовые сценарии развёртывания
 
-Каскад: клиент подключается к **этому** серверу, трафик пересылается на зарубежный хост.
+### Сценарий А: Зарубежный VPS (VPN + Telegram-бот + Маршрутизация S-UI / WARP)
 
-### Шаг 1: Подготовка
+1. Установите `kaskad` и выберите в меню пункт **5) Под ключ: развернуть VPN + Telegram-бота пошагово** (либо поэтапно пункты **2** и **3**).
+2. На этапе VPN укажите желаемый UDP-порт (по умолчанию `54844`), режим веб-панели (`public` / `local` / `caddy`) и пароль администратора (или нажмите Enter для автогенерации).
+3. Откройте веб-панель и создайте сервер внутри AmneziaWG UI на выбранном UDP-порту.
+4. На этапе Telegram-бота укажите токен от `@BotFather`. Скрипт сам подключится к локальной панели внутри Docker-сети, подставит логин/пароль и автоматически найдёт `SERVER_ID`.
+5. Если перед этим сервером стоит промежуточный мост (RU VPS), укажите его адрес в `CLIENT_ENDPOINT` (например `185.10.20.30` или `185.10.20.30:55555`, если на мосту используется другой входной порт).
+6. Напишите боту `/start` в Telegram — если список админов был пуст, бот пришлёт ваш числовой ID. Привяжите его одной командой:
+   ```bash
+   kaskad bot allow 123456789
+   ```
+7. **(Опционально) Включите умную маршрутизацию клиентов через S-UI + WARP**: выберите пункт **7) Маршрутизация трафика S-UI + WARP** (или выполните `kaskad routing install`). Мастер автоматически зарегистрирует профиль Cloudflare WARP, предложит вставить ссылку внешнего прокси для нейросетей и преднастроит веб-панель S-UI, где вы сможете визуально редактировать любые правила и выходы.
 
-Данные **зарубежного** сервера:
+### Сценарий Б: Промежуточный VPS (Каскадный мост)
 
-* **IP-адрес** (например: `45.10.20.30`)
-* **Порт** сервиса
+На промежуточном сервере достаточно запустить `kaskad` → **1) Каскадный мост** (или выполнить одну команду без установки Docker):
 
-### Шаг 2: Настройка этого сервера
+```bash
+# Проброс UDP 54844 -> зарубежный сервер 45.10.20.30:54844
+kaskad bridge add udp 54844 45.10.20.30 54844
 
-1. Запустите `kaskad`.
-2. Выберите протокол или «Кастомное правило».
-3. Введите IP и порт(ы).
-4. Дождитесь сообщения об успешной настройке.
+# Или с кастомным входным портом (вход 51820 -> выход 45.10.20.30:54844)
+kaskad bridge add udp 51820 45.10.20.30 54844
 
-### Шаг 3: Настройка клиента
+# Или IPv4 -> IPv6 через systemd socat relay
+kaskad bridge add-ipv6 udp 54844 2a01:dead:beef::1 54844
+```
 
-1. Откройте клиент (AmneziaWG, v2rayNG, Telegram и т.д.).
-2. В **Endpoint / Адрес сервера** укажите **IP этого VPS** (и входящий порт, если порты различаются).
-3. Подключитесь.
-
-Цепочка: **Клиент → этот VPS → зарубежный сервер**.
-
-В меню скрипта также есть пункт **«ИНСТРУКЦИЯ»**.
+При повторном выполнении `kaskad bridge add` на том же входящем порту (например, после переезда зарубежного VPN на новый IP) старое правило автоматически заменяется новым.
 
 ---
 
-## socat relay: IPv4 → IPv6
+## Переезд на новый сервер и работа с бэкапами
 
-Используйте пункты **8–10** меню для схемы:
+### Вариант 1: Прямая SSH-миграция со старого сервера (`kaskad migrate`)
 
+На текущем VPN-сервере запустите:
+
+```bash
+kaskad migrate
 ```
-AmneziaWG Client (IPv4:54544) → RU VPS → EUR VPS (IPv6:54544)
+
+Мастер запросит IP, порт и пароль (или SSH-ключ) нового VPS, позволит сразу поменять порты/пароль/режим панели при желании, перенесёт `/opt/kaskad`, развернёт Docker, скопирует том `/etc/amnezia` и базу правил `S-UI` (`s-ui.db`), аккуратно остановит старый контейнер бота (чтобы не возник конфликт Telegram polling) и запустит обновлённый стек на новом сервере.
+
+### Вариант 2: Восстановление из AES-256 `.zip` бэкапа
+
+Telegram-бот по команде `/backup` (а также `kaskad vpn backup`) создаёт зашифрованный архив `amnezia-backup-YYYY-MM-DDTHH-MM.zip`.
+
+Чтобы поднять новый сервер из этого файла:
+1. Установите `kaskad` на чистый VPS и загрузите `.zip` файл (например в `/root/backup.zip`).
+2. Выполните:
+   ```bash
+   kaskad vpn restore /root/backup.zip
+   ```
+   Скрипт запросит `BACKUP_PASSWORD`, инициализирует VPN-стек (и при наличии в архиве — стек маршрутизации S-UI + WARP), распакует конфигурации и запустит панель со всеми клиентами.
+
+---
+
+## Справочник CLI-команд
+
+```bash
+kaskad                                         # Главное интерактивное меню с дашбордом статусов
+kaskad status                                  # Полная сводка: IP, BBR, UFW, Мост, VPN, S-UI/WARP, Бот
+kaskad bbr                                     # Активировать IPv4/IPv6 Forwarding + Google BBR
+kaskad update                                  # Обновить код в /opt/kaskad из Git без потери настроек
+
+# Мост (Bridge)
+kaskad bridge                                  # Меню каскадного моста
+kaskad bridge list                             # Показать правила iptables DNAT и socat relay
+kaskad bridge add <udp|tcp> <in> <ip4> [out]   # Создать/заменить правило iptables DNAT
+kaskad bridge add-ipv6 <udp|tcp> <in> <ip6> [out] # Создать/заменить systemd socat relay (IPv4->IPv6)
+kaskad bridge del <udp|tcp> <in_port>          # Удалить переадресацию на указанном порту
+kaskad bridge flush [--yes]                    # Очистить все правила iptables
+
+# VPN-сервер (AmneziaWG UI)
+kaskad vpn                                     # Меню управления VPN
+kaskad vpn install                             # Интерактивный мастер установки / перенастройки
+kaskad vpn configure --udp-ports 54844,51820 --web-mode caddy --domain panel.example.com --user admin --password MyPassword
+kaskad vpn status                              # Адрес панели, логин/пароль, порты и статус контейнера
+kaskad vpn restart | stop | logs [N]           # Управление контейнером VPN
+kaskad vpn backup [-o /root] [-p pass]         # Локальный AES-256 .zip бэкап (включая базу S-UI)
+kaskad vpn restore <archive.zip> [-p pass]     # Восстановление из .zip / .tar.gz бэкапа
+
+# Маршрутизация трафика клиентов (S-UI / sing-box + Cloudflare WARP)
+kaskad routing                                 # Интерактивное меню маршрутизации
+kaskad routing install                         # Мастер установки S-UI + автогенерации WARP + правил
+kaskad routing install --web-mode local --web-port 2095 --ai-proxy "vless://..."
+kaskad routing enable | disable                # Включить / отключить заворот клиентов без разрыва VPN
+kaskad routing set-proxy <URI|off>             # Задать / сменить прокси для нейросетей (proxy-ai)
+kaskad routing warp-regen [--license <KEY>]    # Перевыпустить профиль WARP или привязать ключ WARP+
+kaskad routing test                            # Проверить выходные каналы (direct / warp-out / proxy-ai)
+kaskad routing status | restart | stop | logs [N]
+
+# Telegram-бот
+kaskad bot                                     # Меню управления ботом
+kaskad bot install                             # Интерактивный мастер настройки и сборки бота
+kaskad bot allow <TELEGRAM_USER_ID>            # Добавить ID администратора и применить
+kaskad bot endpoint <HOST_OR_HOST:PORT>        # Обновить CLIENT_ENDPOINT (например IP моста)
+kaskad bot sync-server                         # Заново выбрать SERVER_ID из API панели
+kaskad bot status | restart | rebuild | stop | logs [N]
+
+# Фаервол UFW (+ защита Docker и моста)
+kaskad ufw                                     # Интерактивное меню UFW
+kaskad ufw enable [--ssh-port 22] [--yes]      # Включить UFW + защиту DOCKER-USER и синхронизировать порты
+kaskad ufw sync                                # Пересинхронизировать правила с модулями Мост / VPN / S-UI / Caddy
+kaskad ufw status                              # Статус UFW, защиты Docker и нумерованный список правил
+kaskad ufw allow 8443/tcp                      # Открыть кастомный порт (и на хосте, и в Docker -p 8443:8443)
+kaskad ufw allow 8080/tcp --docker 80          # Открыть порт контейнера с ремаппингом (-p 8080:80)
+kaskad ufw del 8443/tcp                        # Закрыть кастомный порт
+kaskad ufw disable [--yes]                     # Отключить UFW и снять перехват DOCKER-USER
+
+# Миграция
+kaskad migrate                                 # Интерактивный перенос VPN (+ S-UI и Бота) на новый VPS по SSH
 ```
 
-Скрипт устанавливает `socat` и создаёт `systemd`-сервис вида `kaskad-socat-udp-54544`, который:
-- стартует автоматически при загрузке системы;
-- перезапускается при сбое (`Restart=always`);
-- логируется через `journalctl -u kaskad-socat-udp-54544`.
+---
 
-**Важно для AmneziaWG/WireGuard:** при relay через socat source-адрес пакетов меняется на IP RU VPS — это штатное поведение. Настройте `PersistentKeepalive = 25` на клиенте, чтобы туннель не замерзал.
+## Структура проекта
+
+```text
+kaskad/
+├── install.sh                         # Bootstrap-установщик в /opt/kaskad + симлинк /usr/local/bin/kaskad
+├── bin/
+│   └── kaskad                         # Главный CLI-диспетчер и интерактивное меню
+├── lib/
+│   ├── common.sh                      # Работа с /etc/kaskad/*.env, пароли, SHA-256, Docker-пулы и сети
+│   ├── sys.sh                         # BBR, sysctl forwarding, системные проверки
+│   ├── ufw.sh                         # Управление UFW, защита DOCKER-USER, авто-SSH и синхронизация портов
+│   ├── bridge.sh                      # Модуль каскадного моста (iptables DNAT + socat IPv6)
+│   ├── vpn.sh                         # Модуль AmneziaWG UI + режимы public / local / Caddy HTTPS
+│   ├── routing.sh                     # Модуль маршрутизации клиентов через S-UI (sing-box) и WARP
+│   ├── routing_provision.py           # Автогенерация WARP / WARP+, парсер URI прокси и настройка S-UI API
+│   ├── bot.sh                         # Модуль Telegram-бота + автоопределение SERVER_ID
+│   └── migrate.sh                     # Локальные AES-256 бэкапы, restore из .zip и SSH-миграция
+├── templates/
+│   ├── vpn/
+│   │   ├── docker-compose.yml.tpl
+│   │   └── Caddyfile.tpl
+│   ├── routing/
+│   │   └── docker-compose.yml.tpl
+│   └── bot/
+│       └── docker-compose.yml.tpl
+└── services/
+    └── tg-bot/                        # Исходный код Telegram-бота (Python 3.12 / aiogram / pyzipper)
+        ├── Dockerfile
+        ├── requirements.txt
+        ├── .env.example
+        └── bot/
+```

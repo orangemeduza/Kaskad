@@ -1,0 +1,482 @@
+import asyncio
+import html
+import logging
+import random
+import re
+
+from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import Command, CommandStart, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
+
+from bot.backup import send_backup
+from bot.config import Settings
+from bot.keyboards import (
+    REPLY_CLIENTS,
+    REPLY_KEYBOARD,
+    REPLY_MAIN,
+    menu_inline_keyboard,
+    nav_after_config_keyboard,
+)
+from bot.online_cache import OnlineCache
+from bot.panel_client import PanelClient, PanelError
+from bot.qr_image import QR_MAX_CHARS, config_to_png
+
+try:
+    from transliterate import translit
+except ImportError:
+    translit = None
+
+log = logging.getLogger(__name__)
+router = Router()
+
+PAGE_SIZE = 100
+
+# Таблица транслитерации ГОСТ/ISO на случай, если библиотека transliterate не установлена
+TRANSLIT_MAP = {
+    'а': 'a', 'б': 'b', 'в': 'v', 'г': 'g', 'д': 'd', 'е': 'e', 'ё': 'yo',
+    'ж': 'zh', 'з': 'z', 'и': 'i', 'й': 'y', 'к': 'k', 'л': 'l', 'м': 'm',
+    'н': 'n', 'о': 'o', 'п': 'p', 'р': 'r', 'с': 's', 'т': 't', 'у': 'u',
+    'ф': 'f', 'х': 'kh', 'ц': 'ts', 'ч': 'ch', 'ш': 'sh', 'щ': 'shch',
+    'ъ': '', 'ы': 'y', 'ь': '', 'э': 'e', 'ю': 'yu', 'я': 'ya',
+    'А': 'A', 'Б': 'B', 'В': 'V', 'Г': 'G', 'Д': 'D', 'Е': 'E', 'Ё': 'Yo',
+    'Ж': 'Zh', 'З': 'Z', 'И': 'I', 'Й': 'Y', 'К': 'K', 'Л': 'L', 'М': 'M',
+    'Н': 'N', 'О': 'O', 'П': 'P', 'Р': 'R', 'С': 'S', 'Т': 'T', 'У': 'U',
+    'Ф': 'F', 'Х': 'Kh', 'Ц': 'Ts', 'Ч': 'Ch', 'Ш': 'Sh', 'Щ': 'Shch',
+    'Ъ': '', 'Ы': 'Y', 'Ь': '', 'Э': 'E', 'Ю': 'Yu', 'Я': 'Ya',
+}
+
+
+class NewClient(StatesGroup):
+    waiting_name = State()
+
+
+def _menu_text(clients_total: int, online: int | None) -> str:
+    online_part = "—" if online is None else str(online)
+    return (
+        "Управление клиентами\n"
+        f"Клиентов: {clients_total}, онлайн 🟢: {online_part}"
+    )
+
+
+def _client_button_label(client: dict) -> str:
+    traffic = client.get("traffic_human", "?")
+    if client.get("status") == "suspended":
+        return f"{client['name']} · {traffic} · отключён"
+    if traffic == "?":
+        return f"{client['name']} · {traffic}"
+    online_mark = "🟢" if client.get("is_online") else ""
+    return f"{client['name']} · {traffic} · {online_mark}"
+
+
+def _clients_keyboard(clients: list[dict], page: int) -> InlineKeyboardMarkup:
+    start = page * PAGE_SIZE
+    chunk = clients[start : start + PAGE_SIZE]
+    rows: list[list[InlineKeyboardButton]] = []
+    for client in chunk:
+        label = _client_button_label(client)
+        if len(label) > 60:
+            label = label[:57] + "..."
+        rows.append(
+            [InlineKeyboardButton(text=label, callback_data=f"cfg:{client['id']}")]
+        )
+
+    nav: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="←", callback_data=f"list:{page - 1}"))
+    pages = max(1, (len(clients) + PAGE_SIZE - 1) // PAGE_SIZE)
+    nav.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="noop"))
+    if start + PAGE_SIZE < len(clients):
+        nav.append(InlineKeyboardButton(text="→", callback_data=f"list:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append(
+        [
+            InlineKeyboardButton(text="Обновить", callback_data=f"refresh:list:{page}"),
+            InlineKeyboardButton(text="Главная", callback_data="menu"),
+        ]
+    )
+    rows.append([InlineKeyboardButton(text="Новый клиент", callback_data="new")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _safe_filename(name: str) -> str:
+    if translit:
+        try:
+            translated = translit(name, "ru", reversed=True)
+        except Exception:
+            translated = name
+    else:
+        translated = "".join(TRANSLIT_MAP.get(char, char) for char in name)
+
+    cleaned = re.sub(r"[^a-zA-Z]", "", translated)
+    if not cleaned:
+        cleaned = "client"
+
+    rand_num = random.randint(100000, 999999)
+    return f"{cleaned}{rand_num}"
+
+
+def _valid_name(name: str) -> str | None:
+    cleaned = name.strip()
+    if not cleaned or len(cleaned) > 64 or any(ord(char) < 32 for char in cleaned):
+        return None
+    return cleaned
+
+
+async def _tell_panel_error(message: Message, exc: PanelError) -> None:
+    await message.answer(
+        html.escape(str(exc)),
+        reply_markup=REPLY_KEYBOARD,
+    )
+
+
+async def _safe_edit_text(
+    message: Message,
+    text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> None:
+    try:
+        await message.edit_text(text, reply_markup=reply_markup)
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+
+
+def _online_from_cache(online_cache: OnlineCache) -> int | None:
+    count, available = online_cache.snapshot()
+    return None if not available else count
+
+
+async def _fetch_menu_text(panel: PanelClient, online_cache: OnlineCache) -> str:
+    clients = await panel.list_clients()
+    return _menu_text(len(clients), _online_from_cache(online_cache))
+
+
+async def _open_menu(
+    message: Message,
+    panel: PanelClient,
+    online_cache: OnlineCache,
+    edit: bool,
+    *,
+    setup_reply_keyboard: bool = False,
+) -> None:
+    text = await _fetch_menu_text(panel, online_cache)
+    markup = menu_inline_keyboard()
+    if edit:
+        await _safe_edit_text(message, text, reply_markup=markup)
+    elif setup_reply_keyboard:
+        await message.answer(text, reply_markup=REPLY_KEYBOARD)
+        await message.answer("Действия:", reply_markup=markup)
+    else:
+        await message.answer(text, reply_markup=markup)
+
+
+async def _send_bundle(message: Message, panel: PanelClient, client_id: str, fallback_name: str) -> None:
+    configs = await panel.get_configs(client_id)
+    name = configs["name"] or fallback_name
+    base = _safe_filename(name)
+    title = html.escape(name)
+    if len(configs["clean"]) > QR_MAX_CHARS:
+        await message.answer(
+            f"<b>{title}</b>\n"
+            "Конфиг длиннее 2000 символов, QR не помещается. Ниже файл .conf."
+        )
+    else:
+        png = config_to_png(configs["clean"])
+        await message.answer_photo(
+            BufferedInputFile(png, filename=f"{base}-qr.png"),
+            caption=(
+                f"<b>{title}</b>\n"
+                "QR из конфига клиента. Сканируйте в AmneziaWG/Amnezia VPN/Default VPN"
+            ),
+        )
+    await message.answer_document(
+        BufferedInputFile(configs["full"].encode("utf-8"), filename=f"{base}.conf"),
+        caption=f"{title}.conf",
+    )
+    vpn_url = panel.get_vpn_url(configs["full"], client_name=name)
+    link = html.escape(vpn_url)
+    note = (
+        f"<b>{title}</b>\n"
+        "Ссылка для приложения Amnezia VPN/Default VPN.\n"
+    )
+    if len(note) + len(link) + 20 > 4000:
+        await message.answer(note)
+        await message.answer_document(
+            BufferedInputFile(vpn_url.encode("utf-8"), filename=f"{base}-amnezia.txt"),
+            caption="vpn://",
+        )
+        await message.answer(
+            "Готово.",
+            reply_markup=nav_after_config_keyboard(),
+        )
+        return
+    await message.answer(
+        f"{note}\n<code>{link}</code>",
+        reply_markup=nav_after_config_keyboard(),
+    )
+
+
+async def _show_clients(
+    message: Message,
+    panel: PanelClient,
+    online_cache: OnlineCache,
+    page: int,
+    edit: bool,
+) -> None:
+    clients, _, _ = await panel.list_clients_with_traffic()
+    online_count, online_available = online_cache.snapshot()
+    show_online = online_available and online_count is not None
+    if not clients:
+        text = "Клиентов пока нет."
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="Новый клиент", callback_data="new")],
+                [
+                    InlineKeyboardButton(text="Обновить", callback_data="refresh:list:0"),
+                    InlineKeyboardButton(text="Главная", callback_data="menu"),
+                ],
+            ]
+        )
+    else:
+        pages = max(1, (len(clients) + PAGE_SIZE - 1) // PAGE_SIZE)
+        page = min(max(page, 0), pages - 1)
+        online_display = "—" if not show_online else str(online_count)
+        text = (
+            "Выберите клиента — пришлю QR, файл .conf и ссылку vpn://.\n"
+            f"Онлайн: {online_display}"
+        )
+        keyboard = _clients_keyboard(clients, page)
+
+    if edit:
+        await _safe_edit_text(message, text, reply_markup=keyboard)
+    else:
+        await message.answer(text, reply_markup=keyboard)
+
+
+@router.message(CommandStart())
+async def cmd_start(
+    message: Message,
+    state: FSMContext,
+    panel: PanelClient,
+    online_cache: OnlineCache,
+) -> None:
+    await state.clear()
+    try:
+        await _open_menu(
+            message, panel, online_cache, edit=False, setup_reply_keyboard=True
+        )
+    except PanelError as exc:
+        await _tell_panel_error(message, exc)
+
+
+@router.message(Command("menu"), StateFilter("*"))
+@router.message(F.text == REPLY_MAIN, StateFilter("*"))
+async def cmd_menu(
+    message: Message,
+    state: FSMContext,
+    panel: PanelClient,
+    online_cache: OnlineCache,
+) -> None:
+    await state.clear()
+    try:
+        await _open_menu(message, panel, online_cache, edit=False)
+    except PanelError as exc:
+        await _tell_panel_error(message, exc)
+
+
+@router.message(Command("cancel"), StateFilter("*"))
+async def cmd_cancel(
+    message: Message,
+    state: FSMContext,
+    panel: PanelClient,
+    online_cache: OnlineCache,
+) -> None:
+    await state.clear()
+    try:
+        await message.answer("Отменено.")
+        await _open_menu(message, panel, online_cache, edit=False)
+    except PanelError as exc:
+        await _tell_panel_error(message, exc)
+
+
+@router.callback_query(F.data == "menu")
+async def on_menu(
+    callback: CallbackQuery,
+    state: FSMContext,
+    panel: PanelClient,
+    online_cache: OnlineCache,
+) -> None:
+    await state.clear()
+    await callback.answer()
+    if callback.message is None:
+        return
+    try:
+        text = await _fetch_menu_text(panel, online_cache)
+    except PanelError as exc:
+        await _tell_panel_error(callback.message, exc)
+        return
+    await _safe_edit_text(callback.message, text, reply_markup=menu_inline_keyboard())
+
+
+@router.callback_query(F.data == "refresh:menu")
+async def on_refresh_menu(
+    callback: CallbackQuery,
+    state: FSMContext,
+    panel: PanelClient,
+    online_cache: OnlineCache,
+) -> None:
+    await state.clear()
+    await callback.answer("Обновлено")
+    if callback.message is None:
+        return
+    try:
+        text = await _fetch_menu_text(panel, online_cache)
+    except PanelError as exc:
+        await _tell_panel_error(callback.message, exc)
+        return
+    await _safe_edit_text(callback.message, text, reply_markup=menu_inline_keyboard())
+
+
+@router.callback_query(F.data == "noop")
+async def on_noop(callback: CallbackQuery) -> None:
+    await callback.answer()
+
+
+def _parse_list_page(data: str) -> int:
+    try:
+        return int(data.rsplit(":", 1)[-1])
+    except ValueError:
+        return 0
+
+
+@router.callback_query(F.data.startswith("list:"))
+async def on_list(
+    callback: CallbackQuery, panel: PanelClient, online_cache: OnlineCache
+) -> None:
+    await callback.answer()
+    if callback.message is None or callback.data is None:
+        return
+    page = _parse_list_page(callback.data)
+    try:
+        await _show_clients(callback.message, panel, online_cache, page, edit=True)
+    except PanelError as exc:
+        await _tell_panel_error(callback.message, exc)
+
+
+@router.callback_query(F.data.startswith("refresh:list:"))
+async def on_refresh_list(
+    callback: CallbackQuery, panel: PanelClient, online_cache: OnlineCache
+) -> None:
+    await callback.answer("Обновлено")
+    if callback.message is None or callback.data is None:
+        return
+    page = _parse_list_page(callback.data)
+    try:
+        await _show_clients(callback.message, panel, online_cache, page, edit=True)
+    except PanelError as exc:
+        await _tell_panel_error(callback.message, exc)
+
+
+@router.message(Command("clients"), StateFilter("*"))
+@router.message(F.text == REPLY_CLIENTS, StateFilter("*"))
+async def cmd_clients(
+    message: Message,
+    panel: PanelClient,
+    online_cache: OnlineCache,
+    state: FSMContext,
+) -> None:
+    await state.clear()
+    try:
+        await _show_clients(message, panel, online_cache, 0, edit=False)
+    except PanelError as exc:
+        await _tell_panel_error(message, exc)
+
+
+@router.callback_query(F.data.startswith("cfg:"))
+async def on_config(callback: CallbackQuery, panel: PanelClient) -> None:
+    await callback.answer()
+    if callback.message is None or callback.data is None:
+        return
+    client_id = callback.data.split(":", 1)[1]
+    if not client_id:
+        return
+    try:
+        await _send_bundle(callback.message, panel, client_id, client_id)
+    except PanelError as exc:
+        await _tell_panel_error(callback.message, exc)
+
+
+@router.callback_query(F.data == "new")
+async def on_new(callback: CallbackQuery, state: FSMContext) -> None:
+    await callback.answer()
+    await state.set_state(NewClient.waiting_name)
+    if callback.message is None:
+        return
+    await callback.message.answer(
+        "Имя нового клиента. Свободный текст, до 64 символов.\nОтмена: /cancel"
+    )
+
+
+@router.message(Command("new"))
+async def cmd_new(message: Message, state: FSMContext) -> None:
+    await state.set_state(NewClient.waiting_name)
+    await message.answer(
+        "Имя нового клиента. Свободный текст, до 64 символов.\nОтмена: /cancel"
+    )
+
+
+@router.message(NewClient.waiting_name, F.text)
+async def on_name(
+    message: Message,
+    state: FSMContext,
+    panel: PanelClient,
+    bot: Bot,
+    settings: Settings,
+) -> None:
+    raw = message.text or ""
+    if raw.startswith("/"):
+        await message.answer("Сейчас жду имя клиента. Отмена: /cancel")
+        return
+    name = _valid_name(raw)
+    if name is None:
+        await message.answer("Имя должно быть от 1 до 64 символов, без переводов строки.")
+        return
+    try:
+        created = await panel.create_client(name)
+    except PanelError as exc:
+        await _tell_panel_error(message, exc)
+        return
+    await state.clear()
+    log.info("created client id=%s", created["id"])
+    await message.answer(f"Клиент <b>{html.escape(created['name'])}</b> создан.")
+    try:
+        await _send_bundle(message, panel, created["id"], created["name"])
+    except PanelError as exc:
+        await _tell_panel_error(message, exc)
+        return
+
+    # Бэкап после создания нового клиента — фоновая задача, не задерживает ответ
+    asyncio.create_task(
+        send_backup(bot, settings, trigger=f"новый клиент «{name}»")
+    )
+
+
+@router.message(Command("backup"), StateFilter("*"))
+async def cmd_backup(
+    message: Message,
+    bot: Bot,
+    settings: Settings,
+) -> None:
+    """Немедленно создать и прислать бэкап конфигурации панели."""
+    await message.answer("⏳ Создаю бэкап…")
+    await send_backup(bot, settings, trigger="ручной запрос")
