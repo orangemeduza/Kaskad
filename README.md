@@ -15,6 +15,7 @@
 4. **Telegram-бот управления (`kaskad bot`)** — встроенный бот (`services/tg-bot`) в общей Docker-сети с панелью (без проблем с hairpin NAT и сертификатами), с автопоиском `SERVER_ID`, выдачей QR / `.conf` / ссылок `vpn://`, подменой `CLIENT_ENDPOINT` (включая кастомный порт `IP:PORT` моста), мониторингом онлайна и отправкой зашифрованных **AES-256 `.zip` бэкапов** в Telegram.
 5. **Бэкап, Восстановление и SSH-миграция (`kaskad migrate`)** — перенос живого сервера (VPN + S-UI + Telegram-бот) на новый VPS по SSH (по паролю или ключу) за один запуск, а также восстановление узла напрямую из `.zip`-бэкапа.
 6. **Фаервол UFW с защитой Docker (`kaskad ufw`)** — работает как на **каскадном мосту** (с `iptables` DNAT и `socat`), так и на **конечном сервере с Docker**: внедряет фильтрацию цепочки `DOCKER-USER` в `/etc/ufw/after.rules` и `/etc/ufw/after6.rules`, закрывая опубликованные порты контейнеров от обхода UFW, автоматически определяет активные порты SSH и синхронизирует правила с модулями VPN, S-UI, Caddy и Bridge.
+7. **fail2ban (`kaskad fail2ban`)** — установка и jail **sshd** с `banaction = ufw`, автоподхват портов SSH из Kaskad, настройки в `/etc/kaskad/fail2ban.env`, drop-in `/etc/fail2ban/jail.d/99-kaskad.local`.
 
 Все этапы **идемпотентны**: любой модуль можно запускать отдельно, перезапускать повторно для смены портов, паролей, доменов или прокси без потери данных клиентов. Все настройки хранятся в `/etc/kaskad/` (`chmod 600`).
 
@@ -158,6 +159,12 @@ kaskad ufw allow 8080/tcp --docker 80          # Открыть порт кон�
 kaskad ufw del 8443/tcp                        # Закрыть кастомный порт
 kaskad ufw disable [--yes]                     # Отключить UFW и снять перехват DOCKER-USER
 
+# fail2ban (брутфорс SSH)
+kaskad fail2ban                                # Интерактивное меню fail2ban
+kaskad fail2ban install [--yes]                # apt install + jail sshd + UFW ban
+kaskad fail2ban sync | status | unban          # Синхронизация портов SSH / статус / разбанить все
+kaskad fail2ban disable [--yes]                # Удалить jail Kaskad
+
 # Миграция
 kaskad migrate                                 # Интерактивный перенос VPN (+ S-UI и Бота) на новый VPS по SSH
 ```
@@ -175,6 +182,7 @@ kaskad/
 │   ├── common.sh                      # Работа с /etc/kaskad/*.env, пароли, SHA-256, Docker-пулы и сети
 │   ├── sys.sh                         # BBR, sysctl forwarding, системные проверки
 │   ├── ufw.sh                         # Управление UFW, защита DOCKER-USER, авто-SSH и синхронизация портов
+│   ├── fail2ban.sh                    # fail2ban sshd + banaction ufw
 │   ├── bridge.sh                      # Модуль каскадного моста (iptables DNAT + socat IPv6)
 │   ├── vpn.sh                         # Модуль AmneziaWG UI + режимы public / local / Caddy HTTPS
 │   ├── routing.sh                     # Модуль маршрутизации клиентов через S-UI (sing-box) и WARP
@@ -182,6 +190,8 @@ kaskad/
 │   ├── bot.sh                         # Модуль Telegram-бота + автоопределение SERVER_ID
 │   └── migrate.sh                     # Локальные AES-256 бэкапы, restore из .zip и SSH-миграция
 ├── templates/
+│   ├── fail2ban/
+│   │   └── kaskad.local.tpl
 │   ├── vpn/
 │   │   ├── docker-compose.yml.tpl
 │   │   └── Caddyfile.tpl

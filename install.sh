@@ -61,7 +61,7 @@ else
 fi
 
 # Удаляем возможные CRLF на случай копирования файлов с Windows без git
-find "$KASKAD_HOME/bin" "$KASKAD_HOME/lib" "$KASKAD_HOME/install.sh" -type f -exec sed -i 's/\r$//' {} + 2>/dev/null || true
+find "$KASKAD_HOME/bin" "$KASKAD_HOME/lib" "$KASKAD_HOME/templates" "$KASKAD_HOME/install.sh" -type f -exec sed -i 's/\r$//' {} + 2>/dev/null || true
 
 chmod +x "${KASKAD_HOME}/bin/kaskad" "${KASKAD_HOME}/install.sh"
 

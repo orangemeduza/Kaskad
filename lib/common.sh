@@ -8,6 +8,7 @@ KASKAD_RUNTIME="${KASKAD_RUNTIME:-/opt/kaskad/runtime}"
 VPN_ENV_FILE="${KASKAD_ETC}/vpn.env"
 BOT_ENV_FILE="${KASKAD_ETC}/bot.env"
 UFW_ENV_FILE="${KASKAD_ETC}/ufw.env"
+FAIL2BAN_ENV_FILE="${KASKAD_ETC}/fail2ban.env"
 ROUTING_ENV_FILE="${KASKAD_ETC}/routing.env"
 
 VPN_RUNTIME_DIR="${KASKAD_RUNTIME}/vpn"

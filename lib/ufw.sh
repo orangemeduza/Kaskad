@@ -464,6 +464,11 @@ ufw_enable_apply() {
     local ssh_ports
     ssh_ports=$(env_get "$UFW_ENV_FILE" "UFW_SSH_PORTS" "22")
     log_ok "UFW активирован! Защита портов Docker (DOCKER-USER) включена. Разрешённые SSH-порты: ${ssh_ports}"
+    if declare -F fail2ban_prompt_enable_if_inactive &>/dev/null; then
+        fail2ban_prompt_enable_if_inactive "этого сервера"
+    elif declare -F fail2ban_sync &>/dev/null && fail2ban_is_active 2>/dev/null; then
+        fail2ban_sync
+    fi
 }
 
 ufw_enable_interactive() {
@@ -785,6 +790,7 @@ ufw_menu() {
         echo -e "  4) Закрыть дополнительный порт / удалить правило"
         echo -e "  5) Показать все правила UFW (нумерованный список)"
         echo -e "  6) ${RED}Выключить UFW${NC} (и снять перехват DOCKER-USER)"
+        echo -e "  7) fail2ban — защита SSH (статус: $(fail2ban_short_badge))"
         echo -e "  0) Назад в главное меню"
         echo -e "──────────────────────────────────────────────────────────────"
         local choice=""
@@ -806,6 +812,7 @@ ufw_menu() {
             4) ufw_custom_delete_interactive ;;
             5) echo ""; ufw_print_detailed_status; pause_enter ;;
             6) ufw_disable_apply 0; pause_enter ;;
+            7) fail2ban_menu ;;
             0) return 0 ;;
             *) ;;
         esac

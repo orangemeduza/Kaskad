@@ -23,6 +23,8 @@ source "${KASKAD_HOME}/lib/common.sh"
 source "${KASKAD_HOME}/lib/sys.sh"
 # shellcheck source=../lib/ufw.sh
 source "${KASKAD_HOME}/lib/ufw.sh"
+# shellcheck source=../lib/fail2ban.sh
+source "${KASKAD_HOME}/lib/fail2ban.sh"
 # shellcheck source=../lib/bridge.sh
 source "${KASKAD_HOME}/lib/bridge.sh"
 # shellcheck source=../lib/vpn.sh
@@ -89,6 +91,13 @@ Kaskad — универсальная платформа: Каскадный м�
   kaskad ufw del <port>[/<tcp|udp>]              Закрыть дополнительный порт
   kaskad ufw disable [--yes]                     Выключить UFW и снять перехват DOCKER-USER
 
+  # 4b. fail2ban (брутфорс SSH, ban через UFW)
+  kaskad fail2ban                                Интерактивное меню fail2ban
+  kaskad fail2ban install [--yes]                Установить fail2ban и включить jail sshd
+      [--maxretry 5] [--findtime 10m] [--bantime 1h] [--ignoreip "1.2.3.4"]
+  kaskad fail2ban sync | status | unban          Синхронизация, статус, снять все баны
+  kaskad fail2ban disable [--yes]                Удалить jail Kaskad
+
   # 5. Маршрутизация трафика клиентов (S-UI / sing-box + Cloudflare WARP)
   kaskad routing                                 Интерактивное меню маршрутизации (S-UI + WARP)
   kaskad routing install [флаги]                 Установить/перенастроить S-UI, WARP и правила
@@ -117,6 +126,8 @@ kaskad_full_status() {
     echo -e "  BBR / Forward  : congestion=${GREEN}${cc}${NC}, ip_forward=${GREEN}${ipf}${NC}"
     echo ""
     ufw_print_summary
+    echo ""
+    fail2ban_print_summary
     echo ""
     bridge_print_iptables_rules
     echo ""
@@ -175,7 +186,7 @@ kaskad_self_update() {
 kaskad_main_menu() {
     while true; do
         clear
-        local pub_ip bbr_badge bridge_badge vpn_badge bot_badge ufw_badge routing_badge
+        local pub_ip bbr_badge bridge_badge vpn_badge bot_badge ufw_badge f2b_badge routing_badge
         pub_ip=$(detect_public_ipv4)
         local cc
         cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "?")
@@ -183,6 +194,7 @@ kaskad_main_menu() {
 
         bridge_badge=$(bridge_count_rules)
         ufw_badge=$(ufw_short_badge)
+        f2b_badge=$(fail2ban_short_badge)
         routing_badge=$(routing_short_badge)
 
         if vpn_is_installed; then
@@ -212,7 +224,7 @@ kaskad_main_menu() {
         echo -e "${MAGENTA}╔══════════════════════════════════════════════════════════════╗${NC}"
         echo -e "${MAGENTA}║      Kaskad — Каскад / AmneziaWG VPN / Telegram-бот          ║${NC}"
         echo -e "${MAGENTA}╚══════════════════════════════════════════════════════════════╝${NC}"
-        echo -e "  IP: ${CYAN}${pub_ip:-?}${NC}  |  Сеть: ${bbr_badge}  |  UFW: ${ufw_badge}  |  Мост: ${CYAN}${bridge_badge}${NC}"
+        echo -e "  IP: ${CYAN}${pub_ip:-?}${NC}  |  Сеть: ${bbr_badge}  |  UFW: ${ufw_badge}  |  fail2ban: ${f2b_badge}  |  Мост: ${CYAN}${bridge_badge}${NC}"
         echo -e "  VPN: ${vpn_badge}  |  Роутинг: ${routing_badge}  |  TG-бот: ${bot_badge}"
         echo -e "──────────────────────────────────────────────────────────────"
         echo -e "  1) ${CYAN}Каскадный мост${NC} (iptables NAT IPv4 / socat IPv6)"
@@ -221,9 +233,10 @@ kaskad_main_menu() {
         echo -e "  4) ${YELLOW}Бэкап, Восстановление (.zip) и SSH-миграция${NC}"
         echo -e "  5) ${GREEN}Под ключ:${NC} развернуть VPN + Telegram-бота пошагово"
         echo -e "  6) ${YELLOW}Фаервол UFW${NC} (защита портов хоста, Docker и моста)"
-        echo -e "  7) ${GREEN}Маршрутизация трафика S-UI + WARP${NC} (.ru -> WARP, ИИ -> прокси)"
-        echo -e "  8) Системные настройки (BBR / Forwarding) и полный статус"
-        echo -e "  9) Обновить Kaskad из Git"
+        echo -e "  7) ${YELLOW}fail2ban${NC} (брутфорс SSH, бан IP через UFW)"
+        echo -e "  8) ${GREEN}Маршрутизация трафика S-UI + WARP${NC} (.ru -> WARP, ИИ -> прокси)"
+        echo -e "  9) Системные настройки (BBR / Forwarding) и полный статус"
+        echo -e " 10) Обновить Kaskad из Git"
         echo -e "  0) Выход"
         echo -e "──────────────────────────────────────────────────────────────"
         local choice=""
@@ -236,8 +249,9 @@ kaskad_main_menu() {
             4) migrate_menu ;;
             5) kaskad_turnkey_vpn_and_bot ;;
             6) ufw_menu ;;
-            7) routing_menu ;;
-            8)
+            7) fail2ban_menu ;;
+            8) routing_menu ;;
+            9)
                 clear
                 kaskad_full_status
                 echo ""
@@ -247,7 +261,7 @@ kaskad_main_menu() {
                     pause_enter
                 fi
                 ;;
-            9) kaskad_self_update; pause_enter ;;
+            10) kaskad_self_update; pause_enter ;;
             0) exit 0 ;;
             *) ;;
         esac
@@ -278,6 +292,7 @@ main() {
         status)        kaskad_full_status ;;
         bbr|sys)       enable_forwarding_and_bbr; log_ok "IP Forwarding и Google BBR включены." ;;
         ufw|firewall|fw) ufw_cli "$@" ;;
+        fail2ban|f2b)  fail2ban_cli "$@" ;;
         bridge)        bridge_cli "$@" ;;
         vpn)           vpn_cli "$@" ;;
         routing|route|sui|warp) routing_cli "$@" ;;
