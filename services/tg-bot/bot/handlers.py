@@ -27,6 +27,7 @@ from bot.keyboards import (
     REPLY_MONITOR,
     alerts_inline_keyboard,
     chart_inline_keyboard,
+    delete_confirm_keyboard,
     menu_inline_keyboard,
     monitor_inline_keyboard,
     nav_after_config_keyboard,
@@ -114,7 +115,47 @@ def _clients_keyboard(clients: list[dict], page: int) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="Главная", callback_data="menu"),
         ]
     )
-    rows.append([InlineKeyboardButton(text="Новый клиент", callback_data="new")])
+    rows.append(
+        [
+            InlineKeyboardButton(text="Новый клиент", callback_data="new"),
+            InlineKeyboardButton(text="🗑 Удалить", callback_data=f"del:list:{page}"),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _delete_clients_keyboard(clients: list[dict], page: int) -> InlineKeyboardMarkup:
+    start = page * PAGE_SIZE
+    chunk = clients[start : start + PAGE_SIZE]
+    rows: list[list[InlineKeyboardButton]] = []
+    for client in chunk:
+        label = f"🗑 {_client_button_label(client)}"
+        if len(label) > 60:
+            label = label[:57] + "..."
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=label,
+                    callback_data=f"del:ask:{client['id']}:{page}",
+                )
+            ]
+        )
+
+    nav: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="←", callback_data=f"del:list:{page - 1}"))
+    pages = max(1, (len(clients) + PAGE_SIZE - 1) // PAGE_SIZE)
+    nav.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="noop"))
+    if start + PAGE_SIZE < len(clients):
+        nav.append(InlineKeyboardButton(text="→", callback_data=f"del:list:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append(
+        [
+            InlineKeyboardButton(text="← К клиентам", callback_data=f"list:{page}"),
+            InlineKeyboardButton(text="Главная", callback_data="menu"),
+        ]
+    )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -227,12 +268,12 @@ async def _send_bundle(message: Message, panel: PanelClient, client_id: str, fal
         )
         await message.answer(
             "Готово.",
-            reply_markup=nav_after_config_keyboard(),
+            reply_markup=nav_after_config_keyboard(client_id),
         )
         return
     await message.answer(
         f"{note}\n<code>{link}</code>",
-        reply_markup=nav_after_config_keyboard(),
+        reply_markup=nav_after_config_keyboard(client_id),
     )
 
 
@@ -266,6 +307,28 @@ async def _show_clients(
             f"Онлайн: {online_display}"
         )
         keyboard = _clients_keyboard(clients, page)
+
+    if edit:
+        await _safe_edit_text(message, text, reply_markup=keyboard)
+    else:
+        await message.answer(text, reply_markup=keyboard)
+
+
+async def _show_delete_clients(
+    message: Message,
+    panel: PanelClient,
+    page: int,
+    edit: bool,
+) -> None:
+    clients, _, _ = await panel.list_clients_with_traffic()
+    if not clients:
+        text = "Клиентов для удаления нет."
+        keyboard = nav_after_config_keyboard()
+    else:
+        pages = max(1, (len(clients) + PAGE_SIZE - 1) // PAGE_SIZE)
+        page = min(max(page, 0), pages - 1)
+        text = "🗑 <b>Удаление клиента</b>\nВыберите клиента для удаления:"
+        keyboard = _delete_clients_keyboard(clients, page)
 
     if edit:
         await _safe_edit_text(message, text, reply_markup=keyboard)
@@ -478,6 +541,148 @@ async def on_name(
     # Бэкап после создания нового клиента — фоновая задача, не задерживает ответ
     asyncio.create_task(
         send_backup(bot, settings, trigger=f"новый клиент «{name}»")
+    )
+
+
+def _parse_delete_target(data: str, prefix: str) -> tuple[str, int]:
+    rest = data[len(prefix) :]
+    if ":" not in rest:
+        return rest, 0
+    client_id, raw_page = rest.rsplit(":", 1)
+    try:
+        return client_id, max(0, int(raw_page))
+    except ValueError:
+        return rest, 0
+
+
+async def _find_client_name(panel: PanelClient, client_id: str) -> str | None:
+    clients = await panel.list_clients()
+    for client in clients:
+        if client["id"] == client_id:
+            return client["name"]
+    return None
+
+
+@router.message(Command("delete"), StateFilter("*"))
+async def cmd_delete(
+    message: Message,
+    state: FSMContext,
+    panel: PanelClient,
+) -> None:
+    await state.clear()
+    try:
+        await _show_delete_clients(message, panel, 0, edit=False)
+    except PanelError as exc:
+        await _tell_panel_error(message, exc)
+
+
+@router.callback_query(F.data.startswith("del:list:"))
+async def on_delete_list(
+    callback: CallbackQuery,
+    state: FSMContext,
+    panel: PanelClient,
+) -> None:
+    await state.clear()
+    await callback.answer()
+    if callback.message is None or callback.data is None:
+        return
+    page = _parse_list_page(callback.data)
+    try:
+        await _show_delete_clients(callback.message, panel, page, edit=True)
+    except PanelError as exc:
+        await _tell_panel_error(callback.message, exc)
+
+
+@router.callback_query(F.data.startswith("del:ask:"))
+@router.callback_query(F.data.startswith("del:askc:"))
+async def on_delete_ask(
+    callback: CallbackQuery,
+    state: FSMContext,
+    panel: PanelClient,
+) -> None:
+    await state.clear()
+    if callback.message is None or callback.data is None:
+        await callback.answer()
+        return
+
+    from_config = callback.data.startswith("del:askc:")
+    if from_config:
+        client_id = callback.data[len("del:askc:") :]
+        page = 0
+    else:
+        client_id, page = _parse_delete_target(callback.data, "del:ask:")
+
+    if not client_id:
+        await callback.answer()
+        return
+
+    try:
+        client_name = await _find_client_name(panel, client_id)
+    except PanelError as exc:
+        await callback.answer()
+        await _tell_panel_error(callback.message, exc)
+        return
+
+    if client_name is None:
+        await callback.answer("Клиент уже не найден на панели", show_alert=True)
+        if not from_config:
+            try:
+                await _show_delete_clients(callback.message, panel, page, edit=True)
+            except PanelError as exc:
+                await _tell_panel_error(callback.message, exc)
+        return
+
+    await callback.answer()
+    text = (
+        f"🗑 Удалить клиента <b>{html.escape(client_name)}</b>?\n\n"
+        "Конфиг клиента перестанет работать, действие необратимо."
+    )
+    markup = delete_confirm_keyboard(client_id, page)
+    if from_config:
+        await callback.message.answer(text, reply_markup=markup)
+    else:
+        await _safe_edit_text(callback.message, text, reply_markup=markup)
+
+
+@router.callback_query(F.data.startswith("del:ok:"))
+async def on_delete_confirm(
+    callback: CallbackQuery,
+    state: FSMContext,
+    panel: PanelClient,
+    online_cache: OnlineCache,
+    bot: Bot,
+    settings: Settings,
+) -> None:
+    await state.clear()
+    if callback.message is None or callback.data is None:
+        await callback.answer()
+        return
+
+    client_id, _ = _parse_delete_target(callback.data, "del:ok:")
+    if not client_id:
+        await callback.answer()
+        return
+
+    try:
+        client_name = await _find_client_name(panel, client_id) or client_id
+        await panel.delete_client(client_id)
+    except PanelError as exc:
+        await callback.answer()
+        await _tell_panel_error(callback.message, exc)
+        return
+
+    log.info("deleted client id=%s name=%s", client_id, client_name)
+    await online_cache.refresh(panel)
+    await callback.answer("Клиент удалён")
+    await _safe_edit_text(
+        callback.message,
+        f"🗑 Клиент <b>{html.escape(client_name)}</b> удалён.",
+        reply_markup=nav_after_config_keyboard(),
+    )
+
+    # Бэкап после удаления клиента — фоновая задача, не задерживает ответ
+    asyncio.create_task(
+        send_backup(bot, settings, trigger=f"удалён клиент «{client_name}»")
     )
 
 

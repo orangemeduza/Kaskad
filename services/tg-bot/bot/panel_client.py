@@ -158,6 +158,12 @@ class PanelClient:
             "name": str(client.get("name") or name),
         }
 
+    async def delete_client(self, client_id: str) -> None:
+        await self._request(
+            "DELETE",
+            f"/api/servers/{self._server_id}/clients/{client_id}",
+        )
+
     async def get_configs(self, client_id: str) -> dict[str, str]:
         payload = await self._request(
             "GET",
@@ -186,7 +192,12 @@ class PanelClient:
             raise PanelError("Не удалось связаться с панелью") from exc
 
         if response.status_code < 400:
-            return response.json()
+            if response.status_code == 204 or not response.content:
+                return None
+            try:
+                return response.json()
+            except ValueError:
+                return None
 
         log.warning("panel %s %s -> %s", method, path, response.status_code)
         if response.status_code in {401, 403}:

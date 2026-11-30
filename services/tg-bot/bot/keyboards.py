@@ -50,12 +50,38 @@ _ALERT_SHORT_LABELS: dict[str, str] = {
 }
 
 
-def nav_after_config_keyboard() -> InlineKeyboardMarkup:
+def nav_after_config_keyboard(client_id: str | None = None) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    if client_id:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🗑 Удалить клиента",
+                    callback_data=f"del:askc:{client_id}",
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(text="Клиенты", callback_data="list:0"),
+            InlineKeyboardButton(text="Главная", callback_data="menu"),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def delete_confirm_keyboard(client_id: str, page: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="Клиенты", callback_data="list:0"),
-                InlineKeyboardButton(text="Главная", callback_data="menu"),
+                InlineKeyboardButton(
+                    text="🗑 Да, удалить",
+                    callback_data=f"del:ok:{client_id}:{page}",
+                ),
+                InlineKeyboardButton(
+                    text="Отмена",
+                    callback_data=f"list:{page}",
+                ),
             ],
         ]
     )

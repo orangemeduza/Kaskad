@@ -57,6 +57,7 @@ async def run() -> None:
             BotCommand(command="menu", description="Главное меню"),
             BotCommand(command="clients", description="Список клиентов"),
             BotCommand(command="new", description="Новый клиент"),
+            BotCommand(command="delete", description="Удалить клиента"),
             BotCommand(command="monitor", description="Мониторинг сервера"),
             BotCommand(command="alerts", description="Настройка алертов"),
             BotCommand(command="backup", description="Бэкап конфигурации панели"),
