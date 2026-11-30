@@ -6,7 +6,8 @@
 2. **VPN-узел (`kaskad vpn`)** — автоматическое развёртывание и перенастройка `myceliummesh/amneziawg-ui` в Docker с кастомными UDP-портами, автоматическим SHA-256 хешированием пароля и тремя режимами публикации веб-панели:
    - `public` — открытый кастомный TCP-порт `0.0.0.0:<PORT>`;
    - `local` — закрытый порт `127.0.0.1:<PORT>` (для SSH-туннеля или своего Nginx);
-   - `caddy` — автоматический HTTPS (Let's Encrypt) по домену через контейнер `caddy:2-alpine`.
+   - `caddy` — автоматический HTTPS (Let's Encrypt) по домену через контейнер `caddy:2-alpine`;
+   - опциональное ядерное ускорение **`kaskad vpn install-kernel`** (`amneziawg-dkms` + `kernel.panic=10` + автопроверка виртуализации и совместимости конфига с автооткатом), переводящее шифрование внутри Docker-контейнера с userspace `amneziawg-go` напрямую в ядро Linux для кратного снижения нагрузки на CPU.
 3. **Маршрутизация трафика клиентов (`kaskad routing`)** — селективная маршрутизация выходного трафика VPN-клиентов на конечном сервере через веб-панель **S-UI (`alireza7/s-ui` на базе `sing-box`)** и нативный **Cloudflare WARP**:
    - автоматическая генерация WireGuard-аккаунта Cloudflare WARP (с поддержкой ключей `WARP+`) без тяжёлого демона на хосте и без риска оборвать SSH;
    - предзаполненные правила из коробки: сайты и подсети РФ (`.ru`, `.рф`, `geosite-category-ru`, `geoip-ru`) идут через **WARP**, нейросети (`ChatGPT`, `Claude`, `Gemini`, `Perplexity`, `Grok`, `DeepSeek`) — через указанный внешний прокси (`vless://`, `socks5://`, `http://`, `ss://`, `trojan://`, `hy2://`, `vmess://`), а весь остальной трафик — напрямую с IP VPS;
@@ -121,6 +122,9 @@ kaskad bridge flush [--yes]                    # Очистить все пра�
 kaskad vpn                                     # Меню управления VPN
 kaskad vpn install                             # Интерактивный мастер установки / перенастройки
 kaskad vpn configure --udp-ports 54844,51820 --web-mode caddy --domain panel.example.com --user admin --password MyPassword
+kaskad vpn install-kernel [--yes]              # Установить DKMS-модуль ядра amneziawg + kernel.panic=10
+kaskad vpn kernel-status                       # Проверить статус DKMS-модуля и режим (kernel / userspace)
+kaskad vpn remove-kernel [--yes]               # Отключить DKMS-модуль и вернуться на amneziawg-go
 kaskad vpn status                              # Адрес панели, логин/пароль, порты и статус контейнера
 kaskad vpn restart | stop | logs [N]           # Управление контейнером VPN
 kaskad vpn backup [-o /root] [-p pass]         # Локальный AES-256 .zip бэкап (включая базу S-UI)

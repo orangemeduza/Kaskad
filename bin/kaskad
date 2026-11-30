@@ -61,6 +61,9 @@ Kaskad — универсальная платформа: Каскадный м�
       --web-port <54845>
       --domain <panel.example.com>
       --user <admin> --password <secret>
+  kaskad vpn install-kernel [--yes] [--no-restart] Установить DKMS-модуль ядра amneziawg (снижение CPU)
+  kaskad vpn kernel-status                       Статус модуля ядра DKMS и активного движка туннеля
+  kaskad vpn remove-kernel [--yes]               Удалить DKMS-модуль и вернуть userspace (amneziawg-go)
   kaskad vpn status                              Статус, URL панели, логин/пароль и порты
   kaskad vpn restart | stop | logs [N]           Управление контейнером VPN
   kaskad vpn backup [-o /root] [-p pass]         Создать AES-256 .zip бэкап
@@ -183,11 +186,12 @@ kaskad_main_menu() {
         routing_badge=$(routing_short_badge)
 
         if vpn_is_installed; then
-            local vmode vudp
+            local vmode vudp vdp
             vmode=$(env_get "$VPN_ENV_FILE" "WEB_UI_MODE" "public")
             vudp=$(env_get "$VPN_ENV_FILE" "AWG_UDP_PORTS" "54844")
             if vpn_is_running; then
-                vpn_badge="${GREEN}running${NC} (${vmode}, UDP ${vudp})"
+                vdp=$(vpn_kernel_short_badge)
+                vpn_badge="${GREEN}running${NC} (${vmode}, UDP ${vudp}, ${vdp})"
             else
                 vpn_badge="${RED}stopped${NC} (${vmode})"
             fi

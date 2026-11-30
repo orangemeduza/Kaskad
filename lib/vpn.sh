@@ -440,6 +440,471 @@ vpn_configure_flags() {
     vpn_print_summary
 }
 
+# --- МОДУЛЬ ЯДРА AMNEZIAWG (DKMS KERNEL DATAPATH) ---
+
+vpn_detect_virt() {
+    local virt=""
+    if command -v systemd-detect-virt &>/dev/null; then
+        virt=$(systemd-detect-virt 2>/dev/null || true)
+    fi
+    if [[ -z "$virt" ]]; then
+        if [[ -d /proc/vz && ! -d /proc/bc ]]; then
+            virt="openvz"
+        elif grep -qaE 'container=lxc|libpod' /proc/1/environ 2>/dev/null; then
+            virt="lxc"
+        else
+            virt="none"
+        fi
+    fi
+    printf '%s' "${virt:-none}"
+}
+
+vpn_virt_supports_dkms() {
+    if command -v systemd-detect-virt &>/dev/null && systemd-detect-virt --container &>/dev/null; then
+        return 1
+    fi
+    local virt
+    virt=$(vpn_detect_virt)
+    case "$virt" in
+        openvz|lxc|lxc-libvirt|systemd-nspawn|docker|podman|wsl|container*)
+            return 1
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+}
+
+vpn_is_kernel_module_loaded() {
+    [[ -d /sys/module/amneziawg ]]
+}
+
+vpn_kernel_module_version() {
+    local ver=""
+    if [[ -r /sys/module/amneziawg/version ]]; then
+        ver=$(tr -d '[:space:]' < /sys/module/amneziawg/version 2>/dev/null || true)
+    fi
+    local pkg_ver=""
+    if command -v dpkg-query &>/dev/null; then
+        pkg_ver=$(dpkg-query -W -f='${Version}' amneziawg-dkms 2>/dev/null || true)
+    fi
+    if [[ -n "$ver" && -n "$pkg_ver" ]]; then
+        printf '%s (dkms %s)' "$ver" "$pkg_ver"
+    elif [[ -n "$ver" ]]; then
+        printf '%s' "$ver"
+    elif [[ -n "$pkg_ver" ]]; then
+        printf 'dkms %s' "$pkg_ver"
+    fi
+}
+
+# Определяет фактический режим активных туннелей внутри контейнера:
+#   kernel    — интерфейс работает через ядерный драйвер amneziawg.ko
+#   userspace — интерфейс работает через userspace TUN (amneziawg-go / proxy)
+#   idle      — контейнер запущен, но активных интерфейсов ещё нет
+#   stopped   — контейнер остановлен
+vpn_active_datapath_mode() {
+    if ! vpn_is_running; then
+        printf 'stopped'
+        return 0
+    fi
+    local res=""
+    res=$(docker exec "$KASKAD_AWG_CONTAINER" sh -c '
+        if ip link show type amneziawg 2>/dev/null | grep -q "^[0-9]*:"; then
+            echo "kernel"
+        elif ip -o link show 2>/dev/null | grep -qE "^[0-9]+: (wg|awg)"; then
+            echo "userspace"
+        else
+            echo "idle"
+        fi
+    ' 2>/dev/null || echo "unknown")
+    printf '%s' "${res:-unknown}"
+}
+
+vpn_kernel_short_badge() {
+    local dp
+    dp=$(vpn_active_datapath_mode)
+    case "$dp" in
+        kernel)
+            printf '%b' "${GREEN}kmod${NC}"
+            ;;
+        userspace)
+            if vpn_is_kernel_module_loaded; then
+                printf '%b' "${YELLOW}go (нужен рестарт VPN)${NC}"
+            else
+                printf '%b' "${YELLOW}userspace${NC}"
+            fi
+            ;;
+        *)
+            if vpn_is_kernel_module_loaded; then
+                printf '%b' "${GREEN}kmod загружен${NC}"
+            else
+                printf '%b' "${YELLOW}не установлен${NC}"
+            fi
+            ;;
+    esac
+}
+
+vpn_datapath_summary_line() {
+    local dp ver
+    dp=$(vpn_active_datapath_mode)
+    ver=$(vpn_kernel_module_version)
+    case "$dp" in
+        kernel)
+            printf '%b' "${GREEN}kernel space (amneziawg.ko${ver:+, ${ver}})${NC}"
+            ;;
+        userspace)
+            if vpn_is_kernel_module_loaded; then
+                printf '%b' "${YELLOW}userspace (модуль загружен — перезапустите VPN для перехода в ядро)${NC}"
+            else
+                printf '%b' "${YELLOW}userspace (amneziawg-go, без DKMS)${NC}"
+            fi
+            ;;
+        idle)
+            if vpn_is_kernel_module_loaded; then
+                printf '%b' "${GREEN}готов kernel space (${ver:-amneziawg.ko})${NC}, туннелей пока нет"
+            else
+                printf '%b' "${YELLOW}userspace (amneziawg-go)${NC}, туннелей пока нет"
+            fi
+            ;;
+        *)
+            if vpn_is_kernel_module_loaded; then
+                printf '%b' "${CYAN}модуль ядра загружен (${ver:-amneziawg.ko})${NC}"
+            else
+                printf '%b' "${YELLOW}userspace (DKMS не установлен)${NC}"
+            fi
+            ;;
+    esac
+}
+
+_vpn_setup_amnezia_apt_repo() {
+    if grep -Rqs "ppa.launchpadcontent.net/amnezia/ppa" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null; then
+        log_info "Репозиторий Amnezia PPA уже подключён."
+        return 0
+    fi
+
+    local os_id="" codename="" ver_id=""
+    if [[ -f /etc/os-release ]]; then
+        # shellcheck disable=SC1091
+        . /etc/os-release
+        os_id="${ID:-}"
+        codename="${VERSION_CODENAME:-}"
+        ver_id="${VERSION_ID:-}"
+    fi
+
+    local suite="noble"
+    if [[ "$os_id" == "ubuntu" && -n "$codename" ]]; then
+        if curl -fsSLI --max-time 8 "https://ppa.launchpadcontent.net/amnezia/ppa/ubuntu/dists/${codename}/Release" >/dev/null 2>&1; then
+            suite="$codename"
+        else
+            suite="noble"
+        fi
+    elif [[ "$os_id" == "debian" ]]; then
+        local major="${ver_id%%.*}"
+        if [[ "$major" =~ ^[0-9]+$ ]] && (( major <= 12 )); then
+            suite="jammy"
+        else
+            suite="noble"
+        fi
+    fi
+
+    mkdir -p /etc/apt/keyrings
+    local key_file="/etc/apt/keyrings/amnezia.asc"
+    local key_fp="0x75C9DD72C799870E310542E24166F2C257290828"
+
+    log_info "Добавляю официальный GPG-ключ и репозиторий Amnezia PPA (suite: ${suite})..."
+    if curl -fsSL --max-time 15 "https://keyserver.ubuntu.com/pks/lookup?op=get&search=${key_fp}" -o "$key_file" \
+        && grep -q "BEGIN PGP PUBLIC KEY BLOCK" "$key_file" 2>/dev/null; then
+        chmod 644 "$key_file"
+        cat > /etc/apt/sources.list.d/amnezia-kaskad.list <<EOF
+deb [signed-by=${key_file}] https://ppa.launchpadcontent.net/amnezia/ppa/ubuntu ${suite} main
+EOF
+        return 0
+    fi
+
+    rm -f "$key_file"
+    if [[ "$os_id" == "ubuntu" ]]; then
+        log_warn "Прямая загрузка ключа с keyserver не удалась, пробую через add-apt-repository..."
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -qq >/dev/null
+        apt-get install -y -qq software-properties-common gnupg >/dev/null
+        add-apt-repository -y ppa:amnezia/ppa >/dev/null
+        return 0
+    fi
+
+    return 1
+}
+
+# Безопасная проверка совместимости загруженного модуля ядра с живыми конфигами сервера
+# ДО перезапуска рабочего контейнера VPN (не трогает рабочий интерфейс и порт)
+vpn_probe_kernel_compat() {
+    vpn_is_kernel_module_loaded || return 1
+    if ! vpn_is_running; then
+        return 0
+    fi
+
+    docker exec "$KASKAD_AWG_CONTAINER" sh -c '
+        set -e
+        confs=$(ls /etc/amnezia/amneziawg/*.conf 2>/dev/null || true)
+        [ -z "$confs" ] && exit 0
+
+        cleanup() {
+            ip link del kaskadprobe0 2>/dev/null || true
+            rm -f /tmp/kaskadprobe0.conf 2>/dev/null || true
+        }
+        trap cleanup EXIT INT TERM
+
+        for cfg in $confs; do
+            cleanup
+            ip link add kaskadprobe0 type amneziawg
+            # Оставляем секцию [Interface] со всеми обфускационными ключами 2.0/3.0/3.1,
+            # убирая только директивы awg-quick и ListenPort, чтобы не занимать боевой UDP-порт
+            awg-quick strip "$cfg" | sed -E "/^\[Peer\]/,\$d; /^[[:space:]]*ListenPort[[:space:]]*=/d" > /tmp/kaskadprobe0.conf
+            awg setconf kaskadprobe0 /tmp/kaskadprobe0.conf
+            cleanup
+        done
+    '
+}
+
+_vpn_rollback_to_userspace() {
+    log_warn "Выполняю автоматический откат на userspace (amneziawg-go), чтобы сохранить работу VPN..."
+    rm -f /etc/modules-load.d/amneziawg.conf
+    if vpn_is_installed; then
+        (cd "$VPN_RUNTIME_DIR" && docker_compose_cmd stop) >/dev/null 2>&1 || true
+    fi
+    modprobe -r amneziawg >/dev/null 2>&1 || true
+    if vpn_is_installed; then
+        (cd "$VPN_RUNTIME_DIR" && docker_compose_cmd up -d) >/dev/null 2>&1 || true
+        sleep 2
+        if declare -F routing_reapply_if_enabled &>/dev/null; then
+            routing_reapply_if_enabled || true
+        fi
+    fi
+}
+
+vpn_switch_container_to_kernel() {
+    if ! vpn_is_installed || ! vpn_is_running; then
+        return 0
+    fi
+
+    local had_confs=0
+    if docker exec "$KASKAD_AWG_CONTAINER" sh -c 'ls /etc/amnezia/amneziawg/*.conf >/dev/null 2>&1'; then
+        had_confs=1
+    fi
+
+    log_info "Плавно перезапускаю контейнер ${KASKAD_AWG_CONTAINER} для перехода на ядерный драйвер..."
+    (cd "$VPN_RUNTIME_DIR" && docker_compose_cmd restart)
+
+    local attempt=0 dp="unknown"
+    while (( attempt < 24 )); do
+        sleep 0.5
+        if vpn_is_running; then
+            dp=$(vpn_active_datapath_mode)
+            if [[ "$had_confs" -eq 0 && "$dp" != "stopped" ]]; then
+                break
+            fi
+            if [[ "$dp" == "kernel" ]]; then
+                break
+            fi
+        fi
+        attempt=$((attempt + 1))
+    done
+
+    if declare -F routing_reapply_if_enabled &>/dev/null; then
+        routing_reapply_if_enabled || true
+    fi
+
+    if [[ "$had_confs" -eq 1 && "$dp" != "kernel" ]]; then
+        log_error "Туннель не перешёл в режим kernel (текущий статус: ${dp})."
+        _vpn_rollback_to_userspace
+        return 1
+    fi
+
+    return 0
+}
+
+vpn_install_kernel_module() {
+    local auto_yes=0 no_restart=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -y|--yes)        auto_yes=1; shift ;;
+            --no-restart)    no_restart=1; shift ;;
+            *) die "Неизвестный параметр vpn install-kernel: $1 (доступно: --yes, --no-restart)" ;;
+        esac
+    done
+
+    local virt kver
+    virt=$(vpn_detect_virt)
+    kver=$(uname -r)
+
+    log_info "Проверка окружения: ядро=${kver}, виртуализация=${virt}"
+    if ! vpn_virt_supports_dkms; then
+        die "Обнаружена контейнерная виртуализация (${virt}). Установка собственных модулей ядра DKMS недоступна на уровне хостера — VPN продолжит штатно работать через userspace (amneziawg-go)."
+    fi
+
+    ensure_base_packages
+    ensure_kernel_panic_timeout 10
+    log_ok "Страховка sysctl активирована: kernel.panic=$(sysctl -n kernel.panic 2>/dev/null || echo 10)s"
+
+    export DEBIAN_FRONTEND=noninteractive
+    log_info "Обновляю индекс пакетов APT..."
+    apt-get update -qq >/dev/null
+
+    if [[ ! -d "/lib/modules/${kver}/build" ]]; then
+        log_info "Устанавливаю заголовочные файлы текущего ядра (linux-headers-${kver})..."
+        if ! apt-get install -y -qq "linux-headers-${kver}" >/dev/null 2>&1; then
+            log_error "Не удалось установить пакет linux-headers-${kver}."
+            log_warn "Если ядро системы недавно обновлялось, перезагрузите сервер (reboot), чтобы загрузиться в актуальное ядро, и повторите команду."
+            return 1
+        fi
+    fi
+
+    if [[ ! -d "/lib/modules/${kver}/build" ]]; then
+        die "Каталог /lib/modules/${kver}/build отсутствует даже после установки заголовков. Компиляция DKMS невозможна."
+    fi
+
+    _vpn_setup_amnezia_apt_repo || die "Не удалось подключить репозиторий Amnezia PPA."
+
+    log_info "Устанавливаю dkms, компилятор и собираю модуль amneziawg-dkms (обычно 20–45 сек)..."
+    apt-get update -qq >/dev/null
+    if ! apt-get install -y dkms build-essential amneziawg-dkms; then
+        die "Ошибка при установке/сборке пакета amneziawg-dkms. Текущий VPN в Docker не затронут."
+    fi
+
+    mkdir -p /etc/modules-load.d
+    echo "amneziawg" > /etc/modules-load.d/amneziawg.conf
+
+    if ! modprobe amneziawg; then
+        rm -f /etc/modules-load.d/amneziawg.conf
+        die "Не удалось загрузить модуль 'modprobe amneziawg'. Текущий VPN в Docker не затронут."
+    fi
+
+    log_ok "Модуль ядра amneziawg загружен ($(vpn_kernel_module_version))."
+
+    log_info "Проверяю совместимость модуля ядра с текущей конфигурацией сервера (без остановки VPN)..."
+    if ! vpn_probe_kernel_compat; then
+        log_error "Загруженный модуль ядра не поддерживает часть параметров текущего серверного конфига AmneziaWG."
+        rm -f /etc/modules-load.d/amneziawg.conf
+        modprobe -r amneziawg >/dev/null 2>&1 || true
+        die "Модуль выгружен, живой VPN-сервер оставлен на userspace (amneziawg-go) без обрыва клиентов."
+    fi
+    log_ok "Проверка совместимости пройдена успешно."
+
+    if [[ "$no_restart" -eq 1 ]]; then
+        log_info "Флаг --no-restart указан: переход контейнера на модуль ядра произойдёт при следующем 'kaskad vpn restart'."
+        return 0
+    fi
+
+    if vpn_is_running; then
+        if [[ "$(vpn_active_datapath_mode)" == "kernel" ]]; then
+            log_ok "Контейнер ${KASKAD_AWG_CONTAINER} уже работает в режиме kernel space."
+        else
+            if [[ "$auto_yes" -eq 0 && "${KASKAD_NONINTERACTIVE:-0}" != "1" ]]; then
+                if ! prompt_yes_no "Перезапустить контейнер VPN сейчас (~1–2 сек), чтобы переключить трафик на модуль ядра?" "y"; then
+                    log_info "Модуль установлен и загружен. Для активации позже выполните: kaskad vpn restart"
+                    return 0
+                fi
+            fi
+            vpn_switch_container_to_kernel || die "Переход на kernel mode завершился с откатом на userspace."
+            log_ok "Трафик AmneziaWG успешно переведён в ядро Linux (amneziawg.ko)!"
+        fi
+    else
+        log_ok "Модуль ядра готов и будет автоматически использован при запуске контейнера VPN."
+    fi
+}
+
+vpn_remove_kernel_module() {
+    local auto_yes=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -y|--yes) auto_yes=1; shift ;;
+            *) die "Неизвестный параметр vpn remove-kernel: $1" ;;
+        esac
+    done
+
+    if [[ "$auto_yes" -eq 0 && "${KASKAD_NONINTERACTIVE:-0}" != "1" ]]; then
+        prompt_yes_no "Выгрузить и удалить DKMS-модуль amneziawg (вернуть VPN на userspace amneziawg-go)?" "n" || return 0
+    fi
+
+    rm -f /etc/modules-load.d/amneziawg.conf
+    local was_running=0
+    vpn_is_running && was_running=1
+
+    if [[ "$was_running" -eq 1 ]]; then
+        log_info "Временно останавливаю контейнер ${KASKAD_AWG_CONTAINER} для освобождения модуля ядра..."
+        (cd "$VPN_RUNTIME_DIR" && docker_compose_cmd stop)
+    fi
+
+    modprobe -r amneziawg >/dev/null 2>&1 || true
+
+    if dpkg -s amneziawg-dkms &>/dev/null; then
+        log_info "Удаляю пакет amneziawg-dkms..."
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get remove --purge -y -qq amneziawg-dkms >/dev/null || true
+    fi
+
+    if [[ "$was_running" -eq 1 ]]; then
+        log_info "Запускаю контейнер ${KASKAD_AWG_CONTAINER} в режиме userspace..."
+        (cd "$VPN_RUNTIME_DIR" && docker_compose_cmd up -d)
+        sleep 2
+        if declare -F routing_reapply_if_enabled &>/dev/null; then
+            routing_reapply_if_enabled || true
+        fi
+    fi
+
+    log_ok "Модуль ядра amneziawg отключён, VPN работает в режиме userspace (amneziawg-go)."
+}
+
+vpn_kernel_status() {
+    local virt kver kpanic mod_loaded="нет" mod_ver="-" autoload="нет"
+    virt=$(vpn_detect_virt)
+    kver=$(uname -r)
+    kpanic=$(sysctl -n kernel.panic 2>/dev/null || echo "0")
+    if vpn_is_kernel_module_loaded; then
+        mod_loaded="${GREEN}да${NC}"
+        mod_ver=$(vpn_kernel_module_version)
+    else
+        mod_loaded="${YELLOW}нет${NC}"
+    fi
+    [[ -f /etc/modules-load.d/amneziawg.conf ]] && autoload="${GREEN}да (/etc/modules-load.d/amneziawg.conf)${NC}" || autoload="${YELLOW}нет${NC}"
+
+    echo -e "${CYAN}--- Статус ускорения ядра AmneziaWG (DKMS) ---${NC}"
+    echo -e "  Ядро хоста        : ${WHITE}${kver}${NC} (virt: ${CYAN}${virt}${NC})"
+    echo -e "  Поддержка DKMS    : $(vpn_virt_supports_dkms && echo -e "${GREEN}поддерживается${NC}" || echo -e "${RED}недоступна (контейнер хостера)${NC}")"
+    echo -e "  Модуль в ядре     : ${mod_loaded} (${WHITE}${mod_ver:-—}${NC})"
+    echo -e "  Автозагрузка      : ${autoload}"
+    echo -e "  kernel.panic      : ${GREEN}${kpanic}s${NC}"
+    echo -e "  Активный движок   : $(vpn_datapath_summary_line)"
+}
+
+vpn_kernel_menu_interactive() {
+    clear
+    echo -e "${MAGENTA}╔══════════════════════════════════════════════════════════════╗${NC}"
+    echo -e "${MAGENTA}║      Ускорение VPN: ядерный модуль AmneziaWG (DKMS)          ║${NC}"
+    echo -e "${MAGENTA}╚══════════════════════════════════════════════════════════════╝${NC}"
+    echo ""
+    vpn_kernel_status
+    echo ""
+    echo -e "  1) Установить / Обновить модуль ядра DKMS и переключить VPN в kernel space"
+    echo -e "  2) Отключить и удалить модуль DKMS (вернуться на userspace amneziawg-go)"
+    echo -e "  0) Назад"
+    echo -e "──────────────────────────────────────────────────────────────"
+    local ch=""
+    read -rp "Ваш выбор: " ch
+    case "$ch" in
+        1)
+            echo ""
+            vpn_install_kernel_module || true
+            pause_enter
+            ;;
+        2)
+            echo ""
+            vpn_remove_kernel_module || true
+            pause_enter
+            ;;
+        *) ;;
+    esac
+}
+
 vpn_print_summary() {
     if ! vpn_is_installed; then
         echo -e "  VPN AmneziaWG UI: ${YELLOW}не установлен${NC}"
@@ -458,6 +923,7 @@ vpn_print_summary() {
 
     echo -e "${CYAN}--- Параметры VPN-узла AmneziaWG UI ---${NC}"
     echo -e "  Статус контейнера : ${state_str}"
+    echo -e "  Движок туннеля    : $(vpn_datapath_summary_line)"
     echo -e "  Режим Web UI      : ${WHITE}${mode}${NC}"
     echo -e "  Адрес панели      : ${GREEN}${url}${NC}"
     echo -e "  Логин панели      : ${YELLOW}${user}${NC}"
@@ -482,6 +948,7 @@ vpn_menu() {
         echo -e "  6) Восстановить данные из .zip бэкапа (от Telegram-бота)"
         echo -e "  7) Фаервол UFW для этого сервера (статус: $(ufw_short_badge))"
         echo -e "  8) Маршрутизация клиентов S-UI + WARP (статус: $(routing_short_badge))"
+        echo -e "  9) Ускорение CPU: модуль ядра AmneziaWG DKMS (движок: $(vpn_kernel_short_badge))"
         echo -e "  0) Назад в главное меню"
         echo -e "──────────────────────────────────────────────────────────────"
         local choice=""
@@ -515,6 +982,7 @@ vpn_menu() {
             6) migrate_restore_zip_interactive ;;
             7) ufw_menu ;;
             8) routing_menu ;;
+            9) vpn_kernel_menu_interactive ;;
             0) return 0 ;;
             *) ;;
         esac
@@ -536,6 +1004,15 @@ vpn_cli() {
                 vpn_configure_interactive
             fi
             ;;
+        install-kernel|kernel-install|dkms)
+            vpn_install_kernel_module "$@"
+            ;;
+        remove-kernel|kernel-remove|uninstall-kernel)
+            vpn_remove_kernel_module "$@"
+            ;;
+        kernel-status|kmod-status)
+            vpn_kernel_status
+            ;;
         apply)
             vpn_apply
             ;;
@@ -549,6 +1026,10 @@ vpn_cli() {
         restart)
             vpn_is_installed || die "VPN ещё не установлен. Выполните: kaskad vpn install"
             (cd "$VPN_RUNTIME_DIR" && docker_compose_cmd restart)
+            if declare -F routing_reapply_if_enabled &>/dev/null; then
+                sleep 1
+                routing_reapply_if_enabled || true
+            fi
             log_ok "VPN перезапущен."
             ;;
         stop)
@@ -568,7 +1049,7 @@ vpn_cli() {
             migrate_restore_zip_cli "$@"
             ;;
         *)
-            die "Неизвестная команда vpn: ${subcmd}. Доступно: menu, install, configure, apply, status, restart, stop, logs, backup, restore"
+            die "Неизвестная команда vpn: ${subcmd}. Доступно: menu, install, configure, install-kernel, kernel-status, remove-kernel, apply, status, restart, stop, logs, backup, restore"
             ;;
     esac
 }

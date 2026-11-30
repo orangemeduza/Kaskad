@@ -42,9 +42,26 @@ net.ipv6.conf.all.forwarding=1
 net.ipv6.conf.default.forwarding=1
 net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
+kernel.panic=10
 EOF
 
     sysctl -p "$sysctl_file" >/dev/null 2>&1 || true
+}
+
+ensure_kernel_panic_timeout() {
+    local timeout_sec="${1:-10}"
+    local sysctl_file="/etc/sysctl.d/99-kaskad.conf"
+    mkdir -p /etc/sysctl.d
+
+    if [[ ! -f "$sysctl_file" ]]; then
+        enable_forwarding_and_bbr
+    elif grep -q '^kernel\.panic=' "$sysctl_file" 2>/dev/null; then
+        sed -i "s/^kernel\.panic=.*/kernel.panic=${timeout_sec}/" "$sysctl_file"
+    else
+        printf '\nkernel.panic=%s\n' "$timeout_sec" >> "$sysctl_file"
+    fi
+
+    sysctl -qw "kernel.panic=${timeout_sec}" >/dev/null 2>&1 || true
 }
 
 save_iptables_persistent() {
@@ -111,10 +128,11 @@ show_system_tuning_menu() {
     echo -e "${MAGENTA}║            Системные параметры и ускорение (BBR)             ║${NC}"
     echo -e "${MAGENTA}╚══════════════════════════════════════════════════════════════╝${NC}"
     echo ""
-    local cc ipf ip6f pub_ip ufw_state docker_state
+    local cc ipf ip6f kpanic pub_ip ufw_state docker_state
     cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
     ipf=$(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo "0")
     ip6f=$(sysctl -n net.ipv6.conf.all.forwarding 2>/dev/null || echo "0")
+    kpanic=$(sysctl -n kernel.panic 2>/dev/null || echo "0")
     pub_ip=$(detect_public_ipv4)
     if fw_is_ufw_active; then
         if fw_is_docker_ufw_hooked; then
@@ -136,6 +154,7 @@ show_system_tuning_menu() {
     echo -e "  TCP Congestion : ${GREEN}${cc}${NC}"
     echo -e "  IPv4 Forward   : ${GREEN}${ipf}${NC}"
     echo -e "  IPv6 Forward   : ${GREEN}${ip6f}${NC}"
+    echo -e "  Kernel Panic   : ${GREEN}${kpanic}s${NC}"
     echo -e "  UFW Firewall   : ${YELLOW}${ufw_state}${NC}"
     echo -e "  Docker         : ${CYAN}${docker_state}${NC}"
     echo ""
