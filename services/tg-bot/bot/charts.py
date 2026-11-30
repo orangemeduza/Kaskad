@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from io import BytesIO
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Sequence
 
@@ -17,6 +18,8 @@ BORDER_COLOR = (71, 85, 105)     # #475569
 TEXT_PRIMARY = (241, 245, 249)   # #f1f5f9
 TEXT_MUTED = (148, 163, 184)     # #94a3b8
 THRESHOLD_COLOR = (248, 113, 113)  # #f87171
+
+_DISPLAY_TZ = ZoneInfo("Europe/Moscow")
 
 SERIES_COLORS = {
     "cpu": (56, 189, 248),       # #38bdf8 cyan
@@ -86,7 +89,7 @@ def _draw_dashed_hline(
 
 
 def _format_time_label(ts: int, period_sec: int) -> str:
-    dt = datetime.fromtimestamp(ts)
+    dt = datetime.fromtimestamp(ts, tz=_DISPLAY_TZ)
     if period_sec > 86400:
         return dt.strftime("%d.%m")
     return dt.strftime("%H:%M")
