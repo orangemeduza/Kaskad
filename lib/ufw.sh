@@ -72,12 +72,13 @@ ufw_detect_ssh_ports() {
         }' || true)
     fi
 
-    # 5. Фактически слушающие сокеты sshd в ss
+    # 5. Фактически слушающие сокеты sshd в ss (исключая loopback: X11 forwarding 6010+, ssh -R)
     if command -v ss &>/dev/null; then
         while IFS= read -r p; do
             is_valid_port "$p" && candidates+=("$p")
         done < <(ss -tlnp 2>/dev/null | awk '/"sshd"/ {
             addr=$4
+            if (addr ~ /^127\./ || addr ~ /^\[?::1\]?[%:]/ || addr ~ /^\[?::ffff:127\./) next
             if (match(addr, /:[0-9]+$/)) print substr(addr, RSTART+1)
         }' || true)
     fi
