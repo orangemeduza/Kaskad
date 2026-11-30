@@ -594,6 +594,21 @@ _vpn_prepare_apt_locks() {
             fi
         done
     fi
+
+    if command -v fuser &>/dev/null; then
+        local waited=0
+        while fuser /var/lib/apt/lists/lock /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock >/dev/null 2>&1; do
+            if (( waited == 0 )); then
+                log_info "Ожидаю завершения фонового процесса APT/dpkg..."
+            fi
+            sleep 2
+            waited=$((waited + 2))
+            if (( waited >= 180 )); then
+                log_warn "Фоновый процесс APT удерживает блокировку дольше 180с."
+                break
+            fi
+        done
+    fi
 }
 
 _vpn_setup_amnezia_apt_repo() {
@@ -787,6 +802,7 @@ vpn_install_kernel_module() {
     _vpn_setup_amnezia_apt_repo || die "Не удалось подключить репозиторий Amnezia PPA."
 
     log_info "Устанавливаю dkms, компилятор и собираю модуль amneziawg-dkms (обычно 20–45 сек)..."
+    _vpn_prepare_apt_locks
     apt-get "${apt_opts[@]}" update -qq >/dev/null || die "Не удалось обновить индекс APT после подключения PPA."
     if ! apt-get "${apt_opts[@]}" install -y dkms build-essential amneziawg-dkms; then
         die "Ошибка при установке/сборке пакета amneziawg-dkms. Текущий VPN в Docker не затронут."
