@@ -179,6 +179,8 @@ kaskad_self_update() {
             if bot_is_installed && prompt_yes_no "Пересобрать контейнер Telegram-бота?" "y"; then
                 bot_apply 1
             fi
+        else
+            return 1
         fi
     fi
 }
@@ -261,7 +263,14 @@ kaskad_main_menu() {
                     pause_enter
                 fi
                 ;;
-            10) kaskad_self_update; pause_enter ;;
+            10)
+                if kaskad_self_update; then
+                    pause_enter
+                    exec "${KASKAD_HOME}/bin/kaskad" menu
+                else
+                    pause_enter
+                fi
+                ;;
             0) exit 0 ;;
             *) ;;
         esac
