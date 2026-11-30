@@ -576,6 +576,26 @@ vpn_datapath_summary_line() {
     esac
 }
 
+_vpn_prepare_apt_locks() {
+    if command -v systemctl &>/dev/null; then
+        local svc state start_mono now_mono
+        for svc in apt-daily.service apt-daily-upgrade.service; do
+            state=$(systemctl show -p ActiveState --value "$svc" 2>/dev/null || true)
+            if [[ "$state" == "activating" ]]; then
+                start_mono=$(systemctl show -p ExecMainStartTimestampMonotonic --value "$svc" 2>/dev/null || echo "0")
+                now_mono=$(awk '{printf "%.0f", $1 * 1000000}' /proc/uptime 2>/dev/null || echo "0")
+                # Если фоновый apt-daily завис дольше 10 минут (600 млн мкс), аккуратно снимаем только update
+                if [[ "$svc" == "apt-daily.service" && "$start_mono" =~ ^[0-9]+$ && "$now_mono" =~ ^[0-9]+$ ]] \
+                    && (( start_mono > 0 && (now_mono - start_mono) > 600000000 )); then
+                    log_warn "Обнаружен зависший фоновый ${svc} (>10 мин) — останавливаю его для освобождения APT lock..."
+                    systemctl stop "$svc" >/dev/null 2>&1 || systemctl kill --kill-who=all "$svc" >/dev/null 2>&1 || true
+                    sleep 1
+                fi
+            fi
+        done
+    fi
+}
+
 _vpn_setup_amnezia_apt_repo() {
     if grep -Rqs "ppa.launchpadcontent.net/amnezia/ppa" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null; then
         log_info "Репозиторий Amnezia PPA уже подключён."
@@ -625,8 +645,8 @@ EOF
     if [[ "$os_id" == "ubuntu" ]]; then
         log_warn "Прямая загрузка ключа с keyserver не удалась, пробую через add-apt-repository..."
         export DEBIAN_FRONTEND=noninteractive
-        apt-get update -qq >/dev/null
-        apt-get install -y -qq software-properties-common gnupg >/dev/null
+        apt-get -o DPkg::Lock::Timeout=120 update -qq >/dev/null
+        apt-get -o DPkg::Lock::Timeout=120 install -y -qq software-properties-common gnupg >/dev/null
         add-apt-repository -y ppa:amnezia/ppa >/dev/null
         return 0
     fi
@@ -746,12 +766,14 @@ vpn_install_kernel_module() {
     log_ok "Страховка sysctl активирована: kernel.panic=$(sysctl -n kernel.panic 2>/dev/null || echo 10)s"
 
     export DEBIAN_FRONTEND=noninteractive
-    log_info "Обновляю индекс пакетов APT..."
-    apt-get update -qq >/dev/null
+    _vpn_prepare_apt_locks
+    local apt_opts=(-o DPkg::Lock::Timeout=120 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+    log_info "Обновляю индекс пакетов APT (ожидание фоновых блокировок до 120с при необходимости)..."
+    apt-get "${apt_opts[@]}" update -qq >/dev/null || die "Не удалось выполнить apt-get update."
 
     if [[ ! -d "/lib/modules/${kver}/build" ]]; then
         log_info "Устанавливаю заголовочные файлы текущего ядра (linux-headers-${kver})..."
-        if ! apt-get install -y -qq "linux-headers-${kver}" >/dev/null 2>&1; then
+        if ! apt-get "${apt_opts[@]}" install -y -qq "linux-headers-${kver}" >/dev/null 2>&1; then
             log_error "Не удалось установить пакет linux-headers-${kver}."
             log_warn "Если ядро системы недавно обновлялось, перезагрузите сервер (reboot), чтобы загрузиться в актуальное ядро, и повторите команду."
             return 1
@@ -765,8 +787,8 @@ vpn_install_kernel_module() {
     _vpn_setup_amnezia_apt_repo || die "Не удалось подключить репозиторий Amnezia PPA."
 
     log_info "Устанавливаю dkms, компилятор и собираю модуль amneziawg-dkms (обычно 20–45 сек)..."
-    apt-get update -qq >/dev/null
-    if ! apt-get install -y dkms build-essential amneziawg-dkms; then
+    apt-get "${apt_opts[@]}" update -qq >/dev/null || die "Не удалось обновить индекс APT после подключения PPA."
+    if ! apt-get "${apt_opts[@]}" install -y dkms build-essential amneziawg-dkms; then
         die "Ошибка при установке/сборке пакета amneziawg-dkms. Текущий VPN в Docker не затронут."
     fi
 
