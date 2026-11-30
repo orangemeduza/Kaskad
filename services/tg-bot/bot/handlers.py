@@ -722,7 +722,8 @@ async def on_alerts_threshold_input(
     val_str = f"{int(value)}" if metric == "online_min" else f"{value:g}"
     unit = meta["unit"]
     suffix = f" {unit}" if unit and unit != "%" else unit
+    op_html = html.escape(meta["op"])
     await message.answer(
-        f"✅ Порог для <b>{meta['title']}</b> обновлён: <b>{meta['op']} {val_str}{suffix}</b> (алерт включён)."
+        f"✅ Порог для <b>{meta['title']}</b> обновлён: <b>{op_html} {val_str}{suffix}</b> (алерт включён)."
     )
     await _show_alerts(message, monitor, edit=False)

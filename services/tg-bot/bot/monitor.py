@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import time
 from dataclasses import dataclass, field
@@ -287,8 +288,9 @@ class MonitorService:
             suffix = f" {unit}" if unit and unit != "%" else unit
             thr_str = f"{int(rule.threshold)}" if rule.metric == "online_min" else f"{rule.threshold:g}"
             sustain = f" ({rule.sustain_checks} мин подряд)" if rule.sustain_checks > 1 else ""
+            op_html = html.escape(meta["op"])
             lines.append(
-                f"{icon} <b>{meta['title']}</b>: {status} · {meta['op']} {thr_str}{suffix}{sustain}"
+                f"{icon} <b>{meta['title']}</b>: {status} · {op_html} {thr_str}{suffix}{sustain}"
             )
         return "\n".join(lines)
 
