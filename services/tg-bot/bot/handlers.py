@@ -14,6 +14,7 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputMediaPhoto,
     Message,
 )
 
@@ -23,9 +24,14 @@ from bot.keyboards import (
     REPLY_CLIENTS,
     REPLY_KEYBOARD,
     REPLY_MAIN,
+    REPLY_MONITOR,
+    alerts_inline_keyboard,
+    chart_inline_keyboard,
     menu_inline_keyboard,
+    monitor_inline_keyboard,
     nav_after_config_keyboard,
 )
+from bot.monitor import ALERT_META, PERIODS, MonitorService
 from bot.online_cache import OnlineCache
 from bot.panel_client import PanelClient, PanelError
 from bot.qr_image import QR_MAX_CHARS, config_to_png
@@ -57,6 +63,10 @@ TRANSLIT_MAP = {
 
 class NewClient(StatesGroup):
     waiting_name = State()
+
+
+class AlertConfig(StatesGroup):
+    waiting_threshold = State()
 
 
 def _menu_text(clients_total: int, online: int | None) -> str:
@@ -480,3 +490,239 @@ async def cmd_backup(
     """Немедленно создать и прислать бэкап конфигурации панели."""
     await message.answer("⏳ Создаю бэкап…")
     await send_backup(bot, settings, trigger="ручной запрос")
+
+
+# --- Мониторинг сервера, графики и настройка алертов ---
+
+_VALID_CHART_METRICS = {"summary", "cpu", "ram", "disk", "net", "online"}
+
+
+async def _show_monitor(
+    message: Message,
+    monitor: MonitorService,
+    *,
+    edit: bool,
+) -> None:
+    text = monitor.format_status_text()
+    markup = monitor_inline_keyboard()
+    if edit and not message.photo:
+        await _safe_edit_text(message, text, reply_markup=markup)
+    else:
+        await message.answer(text, reply_markup=markup)
+
+
+async def _show_alerts(
+    message: Message,
+    monitor: MonitorService,
+    *,
+    edit: bool,
+) -> None:
+    text = monitor.format_alerts_text()
+    markup = alerts_inline_keyboard(monitor.store.list_rules())
+    if edit and not message.photo:
+        await _safe_edit_text(message, text, reply_markup=markup)
+    else:
+        await message.answer(text, reply_markup=markup)
+
+
+@router.message(Command("monitor"), StateFilter("*"))
+@router.message(F.text == REPLY_MONITOR, StateFilter("*"))
+async def cmd_monitor(
+    message: Message,
+    state: FSMContext,
+    monitor: MonitorService,
+) -> None:
+    await state.clear()
+    await _show_monitor(message, monitor, edit=False)
+
+
+@router.callback_query(F.data == "mon:status")
+async def on_monitor_status(
+    callback: CallbackQuery,
+    state: FSMContext,
+    monitor: MonitorService,
+) -> None:
+    await state.clear()
+    await callback.answer()
+    if callback.message is None:
+        return
+    await _show_monitor(callback.message, monitor, edit=True)
+
+
+@router.callback_query(F.data == "mon:refresh")
+async def on_monitor_refresh(
+    callback: CallbackQuery,
+    state: FSMContext,
+    monitor: MonitorService,
+) -> None:
+    await state.clear()
+    await callback.answer("Обновлено")
+    if callback.message is None:
+        return
+    await _show_monitor(callback.message, monitor, edit=True)
+
+
+@router.callback_query(F.data.startswith("mon:chart:"))
+async def on_monitor_chart(
+    callback: CallbackQuery,
+    state: FSMContext,
+    monitor: MonitorService,
+) -> None:
+    await state.clear()
+    if callback.message is None or callback.data is None:
+        await callback.answer()
+        return
+
+    parts = callback.data.split(":")
+    metric = parts[2] if len(parts) > 2 and parts[2] in _VALID_CHART_METRICS else "summary"
+    period = parts[3] if len(parts) > 3 and parts[3] in PERIODS else "24h"
+    period_label = PERIODS[period][0]
+
+    await callback.answer("Рисую график…")
+    png = await monitor.build_chart_png(metric, period)
+    markup = chart_inline_keyboard(metric, period)
+    caption = f"📈 <b>График мониторинга</b> · период: <b>{period_label}</b>"
+    photo = BufferedInputFile(png, filename=f"monitor-{metric}-{period}.png")
+
+    if callback.message.photo:
+        try:
+            await callback.message.edit_media(
+                InputMediaPhoto(media=photo, caption=caption),
+                reply_markup=markup,
+            )
+            return
+        except TelegramBadRequest as exc:
+            if "message is not modified" in str(exc).lower():
+                return
+            log.debug("edit_media fallback to answer_photo: %s", exc)
+
+    await callback.message.answer_photo(
+        photo=photo,
+        caption=caption,
+        reply_markup=markup,
+    )
+
+
+@router.message(Command("alerts"), StateFilter("*"))
+async def cmd_alerts(
+    message: Message,
+    state: FSMContext,
+    monitor: MonitorService,
+) -> None:
+    await state.clear()
+    await _show_alerts(message, monitor, edit=False)
+
+
+@router.callback_query(F.data == "alerts:menu")
+async def on_alerts_menu(
+    callback: CallbackQuery,
+    state: FSMContext,
+    monitor: MonitorService,
+) -> None:
+    await state.clear()
+    await callback.answer()
+    if callback.message is None:
+        return
+    await _show_alerts(callback.message, monitor, edit=True)
+
+
+@router.callback_query(F.data.startswith("alerts:toggle:"))
+async def on_alerts_toggle(
+    callback: CallbackQuery,
+    monitor: MonitorService,
+) -> None:
+    if callback.message is None or callback.data is None:
+        await callback.answer()
+        return
+    metric = callback.data.split(":", 2)[2]
+    rule = monitor.store.get_rule(metric)
+    if rule is None:
+        await callback.answer("Правило не найдено", show_alert=True)
+        return
+    updated = monitor.store.set_rule_enabled(metric, not rule.enabled)
+    monitor.reset_rule_state(metric)
+    state_lbl = "включён" if (updated and updated.enabled) else "выключен"
+    await callback.answer(f"Алерт {state_lbl}")
+    await _show_alerts(callback.message, monitor, edit=True)
+
+
+@router.callback_query(F.data.startswith("alerts:set:"))
+async def on_alerts_set_start(
+    callback: CallbackQuery,
+    state: FSMContext,
+    monitor: MonitorService,
+) -> None:
+    if callback.message is None or callback.data is None:
+        await callback.answer()
+        return
+    metric = callback.data.split(":", 2)[2]
+    rule = monitor.store.get_rule(metric)
+    if rule is None or metric not in ALERT_META:
+        await callback.answer("Правило не найдено", show_alert=True)
+        return
+
+    meta = ALERT_META[metric]
+    await state.set_state(AlertConfig.waiting_threshold)
+    await state.update_data(alert_metric=metric)
+    await callback.answer()
+
+    cur_str = f"{int(rule.threshold)}" if metric == "online_min" else f"{rule.threshold:g}"
+    await callback.message.answer(
+        f"✏️ Введите новый порог для <b>{meta['title']}</b>\n"
+        f"Ожидается: {meta['hint']}\n"
+        f"Текущее значение: <b>{cur_str}</b>\n\n"
+        "Отмена: /cancel"
+    )
+
+
+@router.message(AlertConfig.waiting_threshold, F.text)
+async def on_alerts_threshold_input(
+    message: Message,
+    state: FSMContext,
+    monitor: MonitorService,
+) -> None:
+    raw = (message.text or "").strip().replace(",", ".")
+    if raw.startswith("/"):
+        await message.answer("Сейчас жду число для порога алерта. Отмена: /cancel")
+        return
+
+    data = await state.get_data()
+    metric = str(data.get("alert_metric", ""))
+    if metric not in ALERT_META:
+        await state.clear()
+        await _show_alerts(message, monitor, edit=False)
+        return
+
+    try:
+        value = float(raw)
+    except ValueError:
+        await message.answer("Введите число (например 85). Отмена: /cancel")
+        return
+
+    if metric in ("cpu", "ram", "disk"):
+        if not (1.0 <= value <= 100.0):
+            await message.answer("Значение должно быть от 1 до 100 (%). Отмена: /cancel")
+            return
+    elif metric == "net":
+        if not (0.1 <= value <= 100000.0):
+            await message.answer("Значение должно быть от 0.1 до 100000 Мбит/с. Отмена: /cancel")
+            return
+    elif metric == "online_min":
+        if value < 0 or value != int(value):
+            await message.answer("Введите целое число ≥ 0. Отмена: /cancel")
+            return
+        value = float(int(value))
+
+    monitor.store.set_rule_threshold(metric, value)
+    monitor.store.set_rule_enabled(metric, True)
+    monitor.reset_rule_state(metric)
+    await state.clear()
+
+    meta = ALERT_META[metric]
+    val_str = f"{int(value)}" if metric == "online_min" else f"{value:g}"
+    unit = meta["unit"]
+    suffix = f" {unit}" if unit and unit != "%" else unit
+    await message.answer(
+        f"✅ Порог для <b>{meta['title']}</b> обновлён: <b>{meta['op']} {val_str}{suffix}</b> (алерт включён)."
+    )
+    await _show_alerts(message, monitor, edit=False)

@@ -11,6 +11,8 @@ from aiogram.types import BotCommand
 from bot.access import AllowlistMiddleware
 from bot.config import load_settings
 from bot.handlers import router
+from bot.metrics_store import MetricsStore
+from bot.monitor import MonitorService
 from bot.online_cache import OnlineCache
 from bot.panel_client import PanelClient
 
@@ -30,6 +32,8 @@ async def run() -> None:
 
     panel = PanelClient(settings)
     online_cache = OnlineCache()
+    metrics_store = MetricsStore()
+    monitor = MonitorService(online_cache=online_cache, store=metrics_store)
     bot = Bot(
         settings.bot_token,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
@@ -37,6 +41,7 @@ async def run() -> None:
     dispatcher = Dispatcher(storage=MemoryStorage())
     dispatcher["panel"] = panel
     dispatcher["online_cache"] = online_cache
+    dispatcher["monitor"] = monitor
     dispatcher["settings"] = settings
     access = AllowlistMiddleware(settings.allowed_user_ids)
     dispatcher.message.outer_middleware(access)
@@ -52,14 +57,17 @@ async def run() -> None:
             BotCommand(command="menu", description="Главное меню"),
             BotCommand(command="clients", description="Список клиентов"),
             BotCommand(command="new", description="Новый клиент"),
+            BotCommand(command="monitor", description="Мониторинг сервера"),
+            BotCommand(command="alerts", description="Настройка алертов"),
             BotCommand(command="backup", description="Бэкап конфигурации панели"),
             BotCommand(command="cancel", description="Отменить ввод"),
         ]
     )
 
-    log.info("Команды установлены, проверяем онлайн клиентов...")
-    await online_cache.poll_once(panel, bot, settings)
-    poll_task = asyncio.create_task(online_cache.run_poll_loop(panel, bot, settings))
+    log.info("Команды установлены, запускаем первичный сбор метрик и онлайна...")
+    await monitor.start_init(settings)
+    await monitor.poll_once(panel, bot, settings)
+    poll_task = asyncio.create_task(monitor.run_poll_loop(panel, bot, settings))
 
     log.info("Бот готов к работе. Начинаем polling Telegram...")
     try:
@@ -70,6 +78,7 @@ async def run() -> None:
             await poll_task
         except asyncio.CancelledError:
             pass
+        metrics_store.close()
         await panel.aclose()
         await bot.session.close()
 

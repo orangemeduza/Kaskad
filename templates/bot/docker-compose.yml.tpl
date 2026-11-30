@@ -4,6 +4,7 @@ services:
       context: __BOT_BUILD_CONTEXT__
     image: kaskad/amnezia-tg-bot:local
     container_name: amnezia-tg-bot
+    pid: "host"
     env_file:
       - ./.env
     restart: unless-stopped

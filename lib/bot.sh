@@ -156,7 +156,8 @@ bot_render_configs() {
         mount_vol=$(env_get "$BOT_ENV_FILE" "BOT_MOUNT_VOLUME" "0")
     fi
 
-    # Формируем .env для контейнера бота (исключая служебные BOT_* ключи не мешает, но копируем чисто)
+    # Формируем .env для контейнера бота и каталог данных мониторинга
+    mkdir -p "${BOT_RUNTIME_DIR}/data"
     cp -f "$BOT_ENV_FILE" "${BOT_RUNTIME_DIR}/.env"
     chmod 600 "${BOT_RUNTIME_DIR}/.env"
 
@@ -170,12 +171,17 @@ import pathlib, sys
 tpl_path, out_path, build_ctx, mount_vol, use_net, extra_host = sys.argv[1:7]
 tpl = pathlib.Path(tpl_path).read_text(encoding="utf-8")
 
+vol_lines = [
+    "    volumes:",
+    "      - ./data:/data",
+    "      - /:/host-root:ro",
+]
 if mount_vol == "1":
-    vol_svc = "    volumes:\n      - amnezia_data:/amnezia-data:ro"
+    vol_lines.append("      - amnezia_data:/amnezia-data:ro")
     vol_root = "\nvolumes:\n  amnezia_data:\n    external: true\n    name: amneziawg-ui_data"
 else:
-    vol_svc = ""
     vol_root = ""
+vol_svc = "\n".join(vol_lines)
 
 if use_net == "1":
     net_svc = "    networks:\n      - awgnet"

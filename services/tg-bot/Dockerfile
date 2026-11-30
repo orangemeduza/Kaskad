@@ -7,7 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_DEFAULT_TIMEOUT=300
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libsodium23 \
+    && apt-get install -y --no-install-recommends libsodium23 fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
