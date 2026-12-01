@@ -29,6 +29,8 @@ source "${KASKAD_HOME}/lib/fail2ban.sh"
 source "${KASKAD_HOME}/lib/bridge.sh"
 # shellcheck source=../lib/vpn.sh
 source "${KASKAD_HOME}/lib/vpn.sh"
+# shellcheck source=../lib/adguard.sh
+source "${KASKAD_HOME}/lib/adguard.sh"
 # shellcheck source=../lib/routing.sh
 source "${KASKAD_HOME}/lib/routing.sh"
 # shellcheck source=../lib/bot.sh
@@ -103,11 +105,16 @@ Kaskad — универсальная платформа: Каскадный м�
   kaskad routing install [флаги]                 Установить/перенастроить S-UI, WARP и правила
       --web-mode <local|public|caddy> [--web-port <2095>] [--domain <fqdn>]
       [--user <admin>] [--password <secret>] [--warp-license <KEY>]
-      [--ai-proxy <vless://...|socks5://...>] [--reset-rules]
+      [--ai-proxy <vless://...|socks5://...>] [--reset-rules] [--adguard | --no-adguard]
   kaskad routing enable | disable                Включить / отключить заворот трафика клиентов VPN
   kaskad routing set-proxy <URI|off>             Указать или убрать прокси для нейросетей (proxy-ai)
   kaskad routing warp-regen [--license <KEY>]    Пересоздать аккаунт Cloudflare WARP / привязать WARP+
+  kaskad routing provision | repair [--no-reset-rules]  Восстановить outbounds/WARP и политику sing-box
   kaskad routing test | status | restart | stop | logs [N]
+
+  # 5b. AdGuard Home (фильтрующий DNS для VPN-клиентов через S-UI)
+  kaskad adguard install [--no-reset-sui]   Развернуть AGH + DNS .ru/final -> AdGuard (вариант Б)
+  kaskad adguard disable | status | restart | stop | logs [N]
 
   # 6. SSH-миграция и обновление
   kaskad migrate                                 Мастер переноса VPN (+ бота и S-UI) на новый VPS по SSH
@@ -136,6 +143,8 @@ kaskad_full_status() {
     vpn_print_summary
     echo ""
     routing_print_summary
+    echo ""
+    adguard_print_summary
     echo ""
     bot_print_summary
 }
@@ -305,6 +314,7 @@ main() {
         bridge)        bridge_cli "$@" ;;
         vpn)           vpn_cli "$@" ;;
         routing|route|sui|warp) routing_cli "$@" ;;
+        adguard|agh)             adguard_cli "$@" ;;
         bot)           bot_cli "$@" ;;
         migrate)       migrate_cli "$@" ;;
         turnkey)       kaskad_turnkey_vpn_and_bot ;;

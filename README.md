@@ -9,9 +9,11 @@
    - `caddy` — автоматический HTTPS (Let's Encrypt) по домену через контейнер `caddy:2-alpine`;
    - опциональное ядерное ускорение **`kaskad vpn install-kernel`** (`amneziawg-dkms` + `kernel.panic=10` + автопроверка виртуализации и совместимости конфига с автооткатом), переводящее шифрование внутри Docker-контейнера с userspace `amneziawg-go` напрямую в ядро Linux для кратного снижения нагрузки на CPU.
 3. **Маршрутизация трафика клиентов (`kaskad routing`)** — селективная маршрутизация выходного трафика VPN-клиентов на конечном сервере через веб-панель **S-UI (`alireza7/s-ui` на базе `sing-box`)** и нативный **Cloudflare WARP**:
-   - автоматическая генерация WireGuard-аккаунта Cloudflare WARP (с поддержкой ключей `WARP+`) без тяжёлого демона на хосте и без риска оборвать SSH;
-   - предзаполненные правила из коробки: сайты и подсети РФ (`.ru`, `.рф`, `geosite-category-ru`, `geoip-ru`) идут через **WARP**, нейросети (`ChatGPT`, `Claude`, `Gemini`, `Perplexity`, `Grok`, `DeepSeek`) — через указанный внешний прокси (`vless://`, `socks5://`, `http://`, `ss://`, `trojan://`, `hy2://`, `vmess://`), а весь остальной трафик — напрямую с IP VPS;
-   - удобное визуальное управление выходами и правилами в веб-интерфейсе **S-UI** (`local` / `public` / `caddy`), мгновенное включение/отключение без обрыва VPN-сессий и без перевыпуска клиентских `.conf`.
+   - два профиля WARP: **`warp-out`** (основной, в т.ч. Google/РФ) и отдельный **`warp-google`** (`/etc/kaskad/warp-google.env`) для **Gemini** с резолвом `ipv6_only`;
+   - предзаполненные правила (`lib/sui_routing_policy.py`, применяются при `routing install` / `provision-sui --reset-rules`): **Gemini/AI Google** → `warp-google`; остальной **Google/YouTube** → `warp-out`; **РФ** (домены, `geosite-ru`, `geoip-ru`, `extra-warp.json` без Google-CIDR) → `warp-out`; **final** → `direct` (IP VPS); для Google — FakeIP DNS и блок **QUIC** (UDP/443), DoH/DoT по умолчанию **не** режутся (жёсткий режим: `SUI_BLOCK_DOH_DOT=1` в `routing.env`);
+   - опционально **AdGuard Home** (`lib/adguard.sh`, `AGH_ENABLED=1`): фильтрующий DNS в Docker (`172.28.200.30`); sing-box шлёт `dns.final` и **DNS для `.ru` / geosite-ru** в AdGuard (**вариант Б**), трафик `.ru` в интернет — по-прежнему WARP; см. [docs/ADGUARD-VPN-CLIENTS.md](docs/ADGUARD-VPN-CLIENTS.md);
+   - опционально: внешний прокси **`proxy-ai`** только для OpenAI/Claude/Perplexity и др. (не для Gemini) — `kaskad routing set-proxy <URI>`;
+   - удобное визуальное управление выходами и правилами в веб-интерфейсе **S-UI** (`local` / `public` / `caddy`), мгновенное включение/отключение без обрыва VPN-сессий.
 4. **Telegram-бот управления (`kaskad bot`)** — встроенный бот (`services/tg-bot`) в общей Docker-сети с панелью (без проблем с hairpin NAT и сертификатами), с автопоиском `SERVER_ID`, выдачей QR / `.conf` / ссылок `vpn://`, подменой `CLIENT_ENDPOINT` (включая кастомный порт `IP:PORT` моста), мониторингом онлайна и отправкой зашифрованных **AES-256 `.zip` бэкапов** в Telegram.
 5. **Бэкап, Восстановление и SSH-миграция (`kaskad migrate`)** — перенос живого сервера (VPN + S-UI + Telegram-бот) на новый VPS по SSH (по паролю или ключу) за один запуск, а также восстановление узла напрямую из `.zip`-бэкапа.
 6. **Фаервол UFW с защитой Docker (`kaskad ufw`)** — работает как на **каскадном мосту** (с `iptables` DNAT и `socat`), так и на **конечном сервере с Docker**: внедряет фильтрацию цепочки `DOCKER-USER` в `/etc/ufw/after.rules` и `/etc/ufw/after6.rules`, закрывая опубликованные порты контейнеров от обхода UFW, автоматически определяет активные порты SSH и синхронизирует правила с модулями VPN, S-UI, Caddy и Bridge.
@@ -140,6 +142,8 @@ kaskad routing set-proxy <URI|off>             # Задать / сменить �
 kaskad routing warp-regen [--license <KEY>]    # Перевыпустить профиль WARP или привязать ключ WARP+
 kaskad routing test                            # Проверить выходные каналы (direct / warp-out / proxy-ai)
 kaskad routing status | restart | stop | logs [N]
+kaskad adguard install                         # AdGuard Home + DNS в sing-box (.ru через AGH)
+kaskad adguard disable | status | restart | logs [N]
 
 # Telegram-бот
 kaskad bot                                     # Меню управления ботом
@@ -185,8 +189,10 @@ kaskad/
 │   ├── fail2ban.sh                    # fail2ban sshd + banaction ufw
 │   ├── bridge.sh                      # Модуль каскадного моста (iptables DNAT + socat IPv6)
 │   ├── vpn.sh                         # Модуль AmneziaWG UI + режимы public / local / Caddy HTTPS
+│   ├── adguard.sh                     # AdGuard Home (фильтрующий DNS для S-UI)
 │   ├── routing.sh                     # Модуль маршрутизации клиентов через S-UI (sing-box) и WARP
-│   ├── routing_provision.py           # Автогенерация WARP / WARP+, парсер URI прокси и настройка S-UI API
+│   ├── routing_provision.py           # WARP / WARP+, warp-google, provision S-UI API
+│   ├── sui_routing_policy.py          # Маршруты sing-box (Gemini, Google, RU, DNS, QUIC)
 │   ├── bot.sh                         # Модуль Telegram-бота + автоопределение SERVER_ID
 │   └── migrate.sh                     # Локальные AES-256 бэкапы, restore из .zip и SSH-миграция
 ├── templates/
@@ -195,8 +201,12 @@ kaskad/
 │   ├── vpn/
 │   │   ├── docker-compose.yml.tpl
 │   │   └── Caddyfile.tpl
+│   ├── adguard/
+│   │   ├── docker-compose.yml.tpl
+│   │   └── AdGuardHome.yaml.tpl       # Преднастройка фильтров (без мастера :53)
 │   ├── routing/
-│   │   └── docker-compose.yml.tpl
+│   │   ├── docker-compose.yml.tpl
+│   │   └── extra-warp.json            # IP-CIDR для РФ/WARP (без Google-префиксов)
 │   └── bot/
 │       └── docker-compose.yml.tpl
 └── services/

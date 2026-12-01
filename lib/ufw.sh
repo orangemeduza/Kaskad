@@ -316,6 +316,26 @@ ufw_sync_all() {
             _ufw_add_route_rule "udp" "any" "443" "$tag"
             desired_tags+=("$tag")
         fi
+
+        if [[ "$(env_get "$ROUTING_ENV_FILE" "AGH_ENABLED" "0")" == "1" ]]; then
+            local agh_mode agh_port agh_doh
+            agh_mode=$(env_get "$ROUTING_ENV_FILE" "AGH_WEB_MODE" "local")
+            agh_port=$(env_get "$ROUTING_ENV_FILE" "AGH_WEB_PORT" "3080")
+            agh_doh=$(env_get "$ROUTING_ENV_FILE" "AGH_DOH_ENABLED" "0")
+
+            if [[ "$agh_mode" == "public" ]] && is_valid_port "$agh_port"; then
+                tag="kaskad:auto:agh-webui:${agh_port}"
+                _ufw_add_host_rule "$agh_port" "tcp" "$tag"
+                _ufw_add_route_rule "tcp" "any" "80" "$tag"
+                desired_tags+=("$tag")
+            fi
+            if [[ "$agh_doh" == "1" ]]; then
+                tag="kaskad:auto:agh-dot:853/tcp"
+                _ufw_add_host_rule "853" "tcp" "$tag"
+                _ufw_add_route_rule "tcp" "any" "853" "$tag"
+                desired_tags+=("$tag")
+            fi
+        fi
     fi
 
     # 3. Каскадный сервер: правила моста (iptables DNAT IPv4->IPv4 и socat IPv4->IPv6)

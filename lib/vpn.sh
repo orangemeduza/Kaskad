@@ -59,17 +59,27 @@ EOF
         sui_path=$(env_get "$ROUTING_ENV_FILE" "SUI_WEB_PATH" "/app/")
     fi
 
+    local agh_mode="local" agh_domain="" agh_doh="0"
+    if [[ -f "$ROUTING_ENV_FILE" ]]; then
+        agh_mode=$(env_get "$ROUTING_ENV_FILE" "AGH_WEB_MODE" "local")
+        agh_domain=$(env_get "$ROUTING_ENV_FILE" "AGH_WEB_DOMAIN" "")
+        agh_doh=$(env_get "$ROUTING_ENV_FILE" "AGH_DOH_ENABLED" "0")
+    fi
+
     local need_caddy=0
     [[ "$mode" == "caddy" ]] && need_caddy=1
     [[ "$sui_mode" == "caddy" && -n "$sui_domain" ]] && need_caddy=1
+    [[ "$(env_get "$ROUTING_ENV_FILE" "AGH_ENABLED" "0")" == "1" && "$agh_mode" == "caddy" && -n "$agh_domain" ]] && need_caddy=1
+    [[ "$agh_doh" == "1" && -n "$agh_domain" ]] && need_caddy=1
 
     # Caddyfile при режиме caddy (для AmneziaWG UI и/или S-UI)
     if [[ "$need_caddy" -eq 1 ]]; then
         [[ "$mode" == "caddy" && -z "$domain" ]] && die "Для режима caddy необходимо указать WEB_UI_DOMAIN."
-        py3_cmd - "${VPN_RUNTIME_DIR}/Caddyfile" "$mode" "$domain" "$sui_mode" "$sui_domain" "$sui_path" <<'PY'
+        py3_cmd - "${VPN_RUNTIME_DIR}/Caddyfile" "$mode" "$domain" "$sui_mode" "$sui_domain" "$sui_path" \
+            "$agh_mode" "$agh_domain" "$agh_doh" <<'PY'
 import pathlib, sys
 
-out_path, vpn_mode, vpn_domain, sui_mode, sui_domain, sui_path = sys.argv[1:7]
+out_path, vpn_mode, vpn_domain, sui_mode, sui_domain, sui_path, agh_mode, agh_domain, agh_doh = sys.argv[1:10]
 sui_prefix = "/" + sui_path.strip("/") if sui_path.strip("/") else "/app"
 
 blocks = []
@@ -101,6 +111,21 @@ else:
             f"""{sui_domain} {{
     encode zstd gzip
     reverse_proxy kaskad-sui:2095
+}}
+"""
+        )
+    if agh_mode == "caddy" and agh_domain:
+        doh_handle = ""
+        if agh_doh == "1":
+            doh_handle = f"""
+    handle /dns-query {{
+        reverse_proxy kaskad-adguard:80
+    }}
+"""
+        blocks.append(
+            f"""{agh_domain} {{
+    encode zstd gzip{doh_handle}
+    reverse_proxy kaskad-adguard:80
 }}
 """
         )

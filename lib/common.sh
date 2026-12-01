@@ -10,10 +10,12 @@ BOT_ENV_FILE="${KASKAD_ETC}/bot.env"
 UFW_ENV_FILE="${KASKAD_ETC}/ufw.env"
 FAIL2BAN_ENV_FILE="${KASKAD_ETC}/fail2ban.env"
 ROUTING_ENV_FILE="${KASKAD_ETC}/routing.env"
+WARP_GOOGLE_ENV_FILE="${KASKAD_ETC}/warp-google.env"
 
 VPN_RUNTIME_DIR="${KASKAD_RUNTIME}/vpn"
 BOT_RUNTIME_DIR="${KASKAD_RUNTIME}/bot"
 ROUTING_RUNTIME_DIR="${KASKAD_RUNTIME}/routing"
+ADGUARD_RUNTIME_DIR="${KASKAD_RUNTIME}/adguard"
 
 KASKAD_DOCKER_NET="kaskad_awgnet"
 KASKAD_AWG_VOLUME="amneziawg-ui_data"
@@ -23,6 +25,10 @@ KASKAD_BOT_CONTAINER="amnezia-tg-bot"
 KASKAD_SUI_CONTAINER="kaskad-sui"
 KASKAD_SUI_DB_VOLUME="kaskad_sui_db"
 KASKAD_SUI_CERT_VOLUME="kaskad_sui_cert"
+KASKAD_ADGUARD_CONTAINER="kaskad-adguard"
+KASKAD_ADGUARD_WORK_VOLUME="kaskad_adguard_work"
+KASKAD_ADGUARD_CONF_VOLUME="kaskad_adguard_conf"
+KASKAD_AGH_IP_OFFSET="30"
 
 # --- ЦВЕТА ---
 RED='\033[0;31m'
@@ -72,8 +78,8 @@ check_os() {
 }
 
 ensure_kaskad_dirs() {
-    mkdir -p "$KASKAD_ETC" "$VPN_RUNTIME_DIR" "$BOT_RUNTIME_DIR" "$ROUTING_RUNTIME_DIR"
-    chmod 700 "$KASKAD_ETC" "$KASKAD_RUNTIME" "$VPN_RUNTIME_DIR" "$BOT_RUNTIME_DIR" "$ROUTING_RUNTIME_DIR" 2>/dev/null || true
+    mkdir -p "$KASKAD_ETC" "$VPN_RUNTIME_DIR" "$BOT_RUNTIME_DIR" "$ROUTING_RUNTIME_DIR" "$ADGUARD_RUNTIME_DIR"
+    chmod 700 "$KASKAD_ETC" "$KASKAD_RUNTIME" "$VPN_RUNTIME_DIR" "$BOT_RUNTIME_DIR" "$ROUTING_RUNTIME_DIR" "$ADGUARD_RUNTIME_DIR" 2>/dev/null || true
 }
 
 # --- БЕЗОПАСНОЕ ЧТЕНИЕ И ЗАПИСЬ KEY=VALUE БЕЗ EVAL/SOURCE ---
@@ -410,6 +416,16 @@ ensure_shared_docker_resources() {
 ensure_sui_docker_volumes() {
     local vol
     for vol in "$KASKAD_SUI_DB_VOLUME" "$KASKAD_SUI_CERT_VOLUME"; do
+        if ! docker volume inspect "$vol" &>/dev/null; then
+            log_info "Создаю Docker-том ${vol}..."
+            docker volume create "$vol" >/dev/null
+        fi
+    done
+}
+
+ensure_adguard_docker_volumes() {
+    local vol
+    for vol in "$KASKAD_ADGUARD_WORK_VOLUME" "$KASKAD_ADGUARD_CONF_VOLUME"; do
         if ! docker volume inspect "$vol" &>/dev/null; then
             log_info "Создаю Docker-том ${vol}..."
             docker volume create "$vol" >/dev/null

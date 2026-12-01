@@ -311,15 +311,84 @@ routing_reapply_if_enabled() {
     fi
 }
 
+# Восстанавливает outbound/endpoints и политику sing-box, если ядро не running (частый сбой после правок в UI S-UI).
+routing_singbox_autorepair_if_needed() {
+    routing_is_enabled || return 0
+    routing_is_running || return 0
+
+    local api_url cooldown_file now last
+    api_url=$(routing_internal_api_url)
+    cooldown_file="${KASKAD_RUNTIME}/.routing_singbox_repair_ts"
+    now=$(date +%s)
+    last="0"
+    [[ -f "$cooldown_file" ]] && last=$(cat "$cooldown_file" 2>/dev/null || echo "0")
+    if [[ "$((now - last))" -lt 90 ]]; then
+        return 0
+    fi
+
+    if py3_cmd "${KASKAD_HOME}/lib/routing_provision.py" check-singbox \
+        --env-file "$ROUTING_ENV_FILE" \
+        --sui-url "$api_url"; then
+        return 0
+    fi
+
+    log_warn "sing-box не работает — восстанавливаю конфигурацию Kaskad (provision-sui --reset-rules)..."
+    echo "$now" >"$cooldown_file" 2>/dev/null || true
+    py3_cmd "${KASKAD_HOME}/lib/routing_provision.py" warp-register \
+        --env-file "$WARP_GOOGLE_ENV_FILE" >/dev/null 2>&1 || true
+    py3_cmd "${KASKAD_HOME}/lib/routing_provision.py" provision-sui \
+        --env-file "$ROUTING_ENV_FILE" \
+        --warp-google-env-file "$WARP_GOOGLE_ENV_FILE" \
+        --sui-url "$api_url" \
+        --reset-rules \
+        || log_warn "Автовосстановление sing-box не завершилось успешно — см. kaskad routing logs"
+    routing_apply_awg_gateway || true
+}
+
+routing_provision_sui_cli() {
+    routing_is_installed || die "Модуль маршрутизации не установлен."
+    routing_is_running || die "Контейнер ${KASKAD_SUI_CONTAINER} не запущен."
+
+    local reset_rules="1"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --no-reset-rules) reset_rules="0"; shift ;;
+            *) die "Неизвестный аргумент: $1" ;;
+        esac
+    done
+
+    local api_url prov_args=()
+    api_url=$(routing_internal_api_url)
+    [[ "$reset_rules" == "1" ]] && prov_args+=("--reset-rules")
+
+    log_info "Применяю конфигурацию S-UI (выходы WARP + правила Kaskad)..."
+    py3_cmd "${KASKAD_HOME}/lib/routing_provision.py" warp-register \
+        --env-file "$WARP_GOOGLE_ENV_FILE" >/dev/null 2>&1 || true
+    py3_cmd "${KASKAD_HOME}/lib/routing_provision.py" provision-sui \
+        --env-file "$ROUTING_ENV_FILE" \
+        --warp-google-env-file "$WARP_GOOGLE_ENV_FILE" \
+        --sui-url "$api_url" \
+        "${prov_args[@]}" || die "Не удалось применить конфигурацию S-UI."
+
+    routing_is_enabled && routing_apply_awg_gateway || true
+    log_ok "Конфигурация sing-box в S-UI восстановлена."
+}
+
 # Фоновый вотчдог на базе docker events: восстанавливает ip rule при рестарте контейнеров VPN
 # и страхует клиентов (fail-open на прямой VPS), если контейнер kaskad-sui остановлен
 routing_watch_daemon_loop() {
     routing_reapply_if_enabled || true
+    local repair_tick=0
 
     while true; do
         if ! command -v docker &>/dev/null; then
             sleep 5
             continue
+        fi
+
+        repair_tick=$((repair_tick + 1))
+        if [[ $((repair_tick % 20)) -eq 0 ]]; then
+            routing_singbox_autorepair_if_needed || true
         fi
 
         while IFS=' ' read -r ev_action ev_name; do
@@ -420,6 +489,9 @@ routing_apply() {
     ensure_shared_docker_resources "$subnet"
     ensure_sui_docker_volumes
 
+    adguard_apply
+    adguard_stop_if_disabled
+
     routing_render_configs
 
     log_info "Запускаю контейнер маршрутизации S-UI (${KASKAD_SUI_CONTAINER})..."
@@ -435,9 +507,12 @@ routing_apply() {
     api_url=$(routing_internal_api_url)
     [[ "$reset_rules" == "1" ]] && prov_args+=("--reset-rules")
 
-    log_info "Настраиваю Cloudflare WARP, выходы и правила маршрутизации в S-UI..."
+    log_info "Настраиваю Cloudflare WARP (warp-out + warp-google), выходы и правила маршрутизации в S-UI..."
+    py3_cmd "${KASKAD_HOME}/lib/routing_provision.py" warp-register \
+        --env-file "$WARP_GOOGLE_ENV_FILE" >/dev/null 2>&1 || true
     py3_cmd "${KASKAD_HOME}/lib/routing_provision.py" provision-sui \
         --env-file "$ROUTING_ENV_FILE" \
+        --warp-google-env-file "$WARP_GOOGLE_ENV_FILE" \
         --sui-url "$api_url" \
         "${prov_args[@]}"
 
@@ -466,7 +541,7 @@ routing_enable_cmd() {
     env_set "$ROUTING_ENV_FILE" "ROUTING_ENABLED" "1"
     routing_install_watch_service
     routing_apply_awg_gateway
-    log_ok "Перехват трафика VPN-клиентов включён (.ru -> WARP, нейросети -> Прокси/WARP, остальное -> VPS)."
+    log_ok "Перехват VPN активен (Gemini -> warp-google, Google/ru -> WARP, остальное -> IP VPS; см. routing install --reset-rules)."
 }
 
 routing_disable_cmd() {
@@ -488,6 +563,7 @@ routing_set_proxy_cli() {
         env_set "$ROUTING_ENV_FILE" "AI_PROXY_URI" ""
         py3_cmd "${KASKAD_HOME}/lib/routing_provision.py" provision-sui \
             --env-file "$ROUTING_ENV_FILE" \
+            --warp-google-env-file "$WARP_GOOGLE_ENV_FILE" \
             --sui-url "$api_url" \
             --clear-proxy
         log_ok "Внешний прокси proxy-ai удалён (трафик ИИ переведён на $(env_get "$ROUTING_ENV_FILE" "AI_FALLBACK_OUTBOUND" "warp-out"))."
@@ -501,6 +577,7 @@ routing_set_proxy_cli() {
     env_set "$ROUTING_ENV_FILE" "AI_PROXY_URI" "$uri"
     py3_cmd "${KASKAD_HOME}/lib/routing_provision.py" provision-sui \
         --env-file "$ROUTING_ENV_FILE" \
+        --warp-google-env-file "$WARP_GOOGLE_ENV_FILE" \
         --sui-url "$api_url"
     log_ok "Прокси для нейросетей (proxy-ai) обновлён в S-UI и применён к ядру sing-box."
 }
@@ -525,6 +602,7 @@ routing_warp_regen_cli() {
         api_url=$(routing_internal_api_url)
         py3_cmd "${KASKAD_HOME}/lib/routing_provision.py" provision-sui \
             --env-file "$ROUTING_ENV_FILE" \
+            --warp-google-env-file "$WARP_GOOGLE_ENV_FILE" \
             --sui-url "$api_url"
     fi
 }
@@ -633,9 +711,9 @@ routing_configure_interactive() {
 
     # 4. Прокси для нейросетей (ChatGPT, Claude, Gemini, Perplexity, Grok и др.)
     echo ""
-    echo -e "${CYAN}--- Маршрут для нейросетей (OpenAI / Claude / Gemini / Grok / Perplexity) ---${NC}"
-    echo -e "  Поддерживаются ссылки: ${WHITE}vless://, socks5://, http://, ss://, trojan://, hy2://, vmess://${NC}"
-    echo -e "  (Оставьте пустым или введите 'none', если хотите пустить ИИ через WARP или напрямую и настроить прокси позже в UI)"
+    echo -e "${CYAN}--- Внешний прокси proxy-ai (OpenAI / Claude / Perplexity, не Gemini) ---${NC}"
+    echo -e "  Gemini идёт через отдельный WARP warp-google; поддерживаются: ${WHITE}vless://, socks5://, http://, ss://, trojan://, hy2://, vmess://${NC}"
+    echo -e "  (Пусто / 'none' — только Gemini/Google/WARP-шаблон без proxy-ai)"
     local ai_proxy="" ai_fallback="$prev_ai_fb"
     prompt_input ai_proxy "Ссылка прокси для нейросетей" "${prev_proxy:-none}"
     if [[ "$ai_proxy" == "none" || "$ai_proxy" == "off" || -z "$ai_proxy" ]]; then
@@ -654,12 +732,16 @@ routing_configure_interactive() {
         done
     fi
 
+    adguard_prompt_enable_settings
+
     local reset_rules="0"
     if routing_is_installed; then
         echo ""
-        if prompt_yes_no "Перезаписать правила маршрутизации в S-UI базовым шаблоном Kaskad (.ru -> WARP, ИИ -> прокси, остальное -> direct)?" "n"; then
+        if prompt_yes_no "Перезаписать правила S-UI шаблоном Kaskad (Gemini->warp-google, Google/ru->WARP, QUIC reject, DoH открыт)?" "n"; then
             reset_rules="1"
         fi
+    elif adguard_is_enabled; then
+        reset_rules="1"
     fi
 
     local enable_now="1"
@@ -684,6 +766,11 @@ routing_configure_interactive() {
     py3_cmd "${KASKAD_HOME}/lib/routing_provision.py" warp-register \
         --env-file "$ROUTING_ENV_FILE" \
         ${warp_lic:+--license "$warp_lic"}
+
+    local agh_prev_mode agh_prev_port
+    agh_prev_mode=$(env_get "$ROUTING_ENV_FILE" "AGH_WEB_MODE" "local")
+    agh_prev_port=$(env_get "$ROUTING_ENV_FILE" "AGH_WEB_PORT" "3080")
+    adguard_sync_firewall "$agh_prev_mode" "$agh_prev_port"
 
     routing_sync_firewall "$prev_mode" "$prev_port"
     routing_apply "$reset_rules"
@@ -737,6 +824,8 @@ routing_configure_flags() {
             --disable)      enable_now="0"; shift ;;
             --enable)       enable_now="1"; shift ;;
             --reset-rules)  reset_rules="1"; shift ;;
+            --adguard)      env_set "$ROUTING_ENV_FILE" "AGH_ENABLED" "1"; env_set "$ROUTING_ENV_FILE" "AGH_RU_DNS" "adguard"; shift ;;
+            --no-adguard)   env_set "$ROUTING_ENV_FILE" "AGH_ENABLED" "0"; shift ;;
             --image)        image="$2"; shift 2 ;;
             *) die "Неизвестный параметр routing install: $1" ;;
         esac
@@ -772,11 +861,21 @@ routing_configure_flags() {
     env_set "$ROUTING_ENV_FILE" "ROUTING_ENABLED" "$enable_now"
     env_set "$ROUTING_ENV_FILE" "ROUTING_FAIL_OPEN" "1"
 
+    if [[ "$(env_get "$ROUTING_ENV_FILE" "AGH_ENABLED" "0")" == "1" ]]; then
+        env_set "$ROUTING_ENV_FILE" "AGH_RU_DNS" "$(env_get "$ROUTING_ENV_FILE" "AGH_RU_DNS" "adguard")"
+        env_set "$ROUTING_ENV_FILE" "AGH_WEB_MODE" "$(env_get "$ROUTING_ENV_FILE" "AGH_WEB_MODE" "local")"
+        env_set "$ROUTING_ENV_FILE" "AGH_WEB_PORT" "$(env_get "$ROUTING_ENV_FILE" "AGH_WEB_PORT" "3080")"
+    fi
+
     py3_cmd "${KASKAD_HOME}/lib/routing_provision.py" warp-register \
         --env-file "$ROUTING_ENV_FILE" \
         ${warp_lic:+--license "$warp_lic"}
 
+    adguard_sync_firewall \
+        "$(env_get "$ROUTING_ENV_FILE" "AGH_WEB_MODE" "local")" \
+        "$(env_get "$ROUTING_ENV_FILE" "AGH_WEB_PORT" "3080")"
     routing_sync_firewall "$prev_mode" "$prev_port"
+    [[ "$(env_get "$ROUTING_ENV_FILE" "AGH_ENABLED" "0")" == "1" && "$reset_rules" != "1" ]] && reset_rules="1"
     routing_apply "$reset_rules"
     routing_print_summary
 }
@@ -830,6 +929,7 @@ routing_print_summary() {
     echo -e "  Логин / Пароль    : ${YELLOW}${user}${NC} / ${YELLOW}${pass}${NC}"
     echo -e "  Cloudflare WARP   : ${CYAN}${warp_v4}${NC} (${warp_type}) -> сайты .ru / .рф / РФ"
     echo -e "  Маршрут ИИ        : ${CYAN}${ai_desc}${NC}"
+    adguard_print_summary
 }
 
 routing_menu() {
@@ -849,6 +949,7 @@ routing_menu() {
         echo -e "  6) Проверить работу выходных каналов (Direct / WARP / Proxy AI)"
         echo -e "  7) Перезапустить контейнер S-UI"
         echo -e "  8) Показать последние логи S-UI / sing-box"
+        echo -e "  9) ${GREEN}AdGuard Home${NC} (установить / отключить фильтрующий DNS)"
         echo -e "  0) Назад в главное меню"
         echo -e "──────────────────────────────────────────────────────────────"
         local choice=""
@@ -901,6 +1002,21 @@ routing_menu() {
                 routing_is_installed || { log_warn "S-UI не установлен."; pause_enter; continue; }
                 echo ""
                 (cd "$ROUTING_RUNTIME_DIR" && docker_compose_cmd logs --tail=60)
+                pause_enter
+                ;;
+            9)
+                echo ""
+                if adguard_is_enabled && adguard_is_running; then
+                    adguard_print_summary
+                    echo ""
+                    if prompt_yes_no "Отключить AdGuard Home?" "n"; then
+                        adguard_disable_cmd
+                    else
+                        adguard_cli status
+                    fi
+                elif prompt_yes_no "Установить AdGuard Home (DNS .ru + остальное через фильтр, трафик .ru → WARP)?" "y"; then
+                    adguard_install_cmd
+                fi
                 pause_enter
                 ;;
             0) return 0 ;;
@@ -969,8 +1085,11 @@ routing_cli() {
         watch-daemon)
             routing_watch_daemon_loop
             ;;
+        provision|repair)
+            routing_provision_sui_cli "$@"
+            ;;
         *)
-            die "Неизвестная команда routing: ${subcmd}. Доступно: menu, install, enable, disable, set-proxy, warp-regen, test, status, restart, stop, logs"
+            die "Неизвестная команда routing: ${subcmd}. Доступно: menu, install, enable, disable, set-proxy, warp-regen, provision, repair, test, status, restart, stop, logs"
             ;;
     esac
 }

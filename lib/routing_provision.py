@@ -18,6 +18,19 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+try:
+    from sui_routing_policy import (
+        build_vpn_routing_sui_config,
+        build_warp_google_endpoint,
+        ensure_extra_warp_rules,
+    )
+except ImportError:
+    from lib.sui_routing_policy import (  # type: ignore[no-redef]
+        build_vpn_routing_sui_config,
+        build_warp_google_endpoint,
+        ensure_extra_warp_rules,
+    )
+
 CF_WARP_API_BASE = "https://api.cloudflareclient.com/v0a2158"
 CF_DEFAULT_PUBKEY = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
 CF_DEFAULT_HOST = "162.159.192.1"
@@ -685,14 +698,23 @@ class SuiClient:
         data = res.get("obj")
         return data if isinstance(data, dict) else {}
 
-    def save(self, obj_type: str, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def save(self, obj_type: str, action: str, payload: dict[str, Any] | str | int) -> dict[str, Any]:
+        if action == "del":
+            if isinstance(payload, dict) and "id" in payload:
+                data = json.dumps(str(payload["id"]))
+            else:
+                data = json.dumps(str(payload))
+        else:
+            if not isinstance(payload, dict):
+                raise TypeError("save(): для action != del ожидается dict")
+            data = json.dumps(payload, ensure_ascii=False)
         return self._req(
             "POST",
             "api/save",
             {
                 "object": obj_type,
                 "action": action,
-                "data": json.dumps(payload, ensure_ascii=False),
+                "data": data,
             },
         )
 
@@ -845,6 +867,27 @@ def _upsert_object(client: SuiClient, obj_type: str, existing_list: Any, payload
         client.save(obj_type, "new", payload)
 
 
+def _default_warp_google_env_file(routing_env_file: str) -> str:
+    etc = os.path.dirname(os.path.abspath(routing_env_file))
+    return os.path.join(etc, "warp-google.env")
+
+
+def _docker_volume_mountpoint(volume_name: str) -> str:
+    try:
+        return subprocess.check_output(
+            ["docker", "volume", "inspect", "-f", "{{ .Mountpoint }}", volume_name],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        ).strip()
+    except Exception:
+        return ""
+
+
+def _kaskad_home() -> str:
+    return os.environ.get("KASKAD_HOME", "/opt/kaskad")
+
+
 def _config_is_uninitialized(cfg: dict[str, Any]) -> bool:
     route = cfg.get("route")
     if not isinstance(route, dict):
@@ -852,8 +895,80 @@ def _config_is_uninitialized(cfg: dict[str, Any]) -> bool:
     rules = route.get("rules")
     if not isinstance(rules, list) or len(rules) <= 2:
         return True
-    raw = json.dumps(route)
-    return "warp-out" not in raw
+    raw = json.dumps(cfg)
+    return "warp-google" not in raw or "fakeip-google" not in raw
+
+
+KASKAD_REQUIRED_OUTBOUND_TAGS = ("direct",)
+KASKAD_REQUIRED_ENDPOINT_TAGS = ("warp-out", "warp-google")
+
+
+def _sui_core_objects_missing(outbounds: Any, endpoints: Any) -> bool:
+    for tag in KASKAD_REQUIRED_OUTBOUND_TAGS:
+        if _find_by_tag(outbounds, tag) is None:
+            return True
+    for tag in KASKAD_REQUIRED_ENDPOINT_TAGS:
+        if _find_by_tag(endpoints, tag) is None:
+            return True
+    return False
+
+
+def _config_needs_kaskad_reapply(cfg: dict[str, Any], *, adguard_enabled: bool) -> bool:
+    if not isinstance(cfg, dict) or _config_is_uninitialized(cfg):
+        return True
+    dns_raw = json.dumps(cfg.get("dns") or {})
+    has_adguard_dns = '"tag": "adguard"' in dns_raw
+    if adguard_enabled and not has_adguard_dns:
+        return True
+    if not adguard_enabled and has_adguard_dns:
+        return True
+    # Старая политика: detour direct на DNS до AGH — sing-box падает, если outbound direct удалили в UI S-UI.
+    if has_adguard_dns and '"detour": "direct"' in dns_raw:
+        return True
+    return False
+
+
+def _singbox_is_running(client: SuiClient) -> bool:
+    try:
+        st = client.status()
+    except Exception:
+        st = {}
+    sb_info = st.get("singbox") if isinstance(st.get("singbox"), dict) else {}
+    running_flag = sb_info.get("running")
+    if running_flag is True:
+        return True
+    if running_flag is False:
+        return False
+    # S-UI 1.6.x иногда не отдаёт running — проверяем реальный dial через direct.
+    try:
+        res = client.check_outbound("direct", "https://www.cloudflare.com/cdn-cgi/trace")
+        obj = res.get("obj") if isinstance(res.get("obj"), dict) else {}
+        return bool(obj.get("OK"))
+    except Exception:
+        return False
+
+
+def _save_routing_config_and_restart(client: SuiClient, cfg: dict[str, Any]) -> bool:
+    client.save("config", "set", cfg)
+    client.restart_sb()
+    time.sleep(2.0)
+    return _singbox_is_running(client)
+
+
+def _adguard_dns_params(routing_env: dict[str, str], vpn_env: dict[str, str]) -> tuple[str | None, str | None, str]:
+    """Возвращает (adguard_server_ip, awgnet_cidr, ru_dns_server_tag)."""
+    enabled = str(routing_env.get("AGH_ENABLED", "0")).strip().lower() in ("1", "true", "yes", "on")
+    if not enabled:
+        return None, None, "cf-warp"
+
+    server = (routing_env.get("AGH_SERVER") or "").strip()
+    if not server:
+        return None, None, "cf-warp"
+
+    awgnet = (vpn_env.get("AWG_DOCKER_SUBNET") or "172.28.200.0/24").strip()
+    ru_mode = (routing_env.get("AGH_RU_DNS") or "adguard").strip().lower()
+    ru_tag = "adguard" if ru_mode in ("adguard", "agh", "1", "on", "yes", "true") else "cf-warp"
+    return server, awgnet, ru_tag
 
 
 def _patch_ai_outbound_in_existing_config(cfg: dict[str, Any], new_ai_tag: str) -> bool:
@@ -888,7 +1003,7 @@ def cmd_provision_sui(args: argparse.Namespace) -> int:
         print("В routing.env не задан SUI_PLAIN_PASSWORD.", file=sys.stderr)
         return 1
 
-    # Проверяем наличие WARP-профиля
+    # Проверяем наличие WARP-профиля (основной warp-out)
     if not env.get("WARP_PRIVATE_KEY"):
         rc = cmd_warp_register(
             argparse.Namespace(env_file=args.env_file, force=False, license=env.get("WARP_LICENSE_KEY", ""))
@@ -896,6 +1011,24 @@ def cmd_provision_sui(args: argparse.Namespace) -> int:
         if rc != 0:
             return rc
         env = env_read_all(args.env_file)
+
+    warp_google_env_file = (args.warp_google_env_file or "").strip() or _default_warp_google_env_file(args.env_file)
+    google_env = env_read_all(warp_google_env_file)
+    if not google_env.get("WARP_PRIVATE_KEY"):
+        rc = cmd_warp_register(argparse.Namespace(env_file=warp_google_env_file, force=False, license=""))
+        if rc != 0:
+            return rc
+        google_env = env_read_all(warp_google_env_file)
+    if not google_env.get("WARP_GOOGLE_PEER_HOST"):
+        env_write_updates(warp_google_env_file, {"WARP_GOOGLE_PEER_HOST": "162.159.192.1"})
+        google_env = env_read_all(warp_google_env_file)
+
+    db_mount = _docker_volume_mountpoint("kaskad_sui_db")
+    if db_mount:
+        ensure_extra_warp_rules(
+            db_mount,
+            os.path.join(_kaskad_home(), "templates", "routing", "extra-warp.json"),
+        )
 
     reserved = [int(x) for x in env.get("WARP_RESERVED", "0,0,0").split(",") if x.strip().isdigit()]
     while len(reserved) < 3:
@@ -945,13 +1078,11 @@ def cmd_provision_sui(args: argparse.Namespace) -> int:
     }
 
     ai_proxy_uri = env.get("AI_PROXY_URI", "").strip()
-    ai_fallback_mode = env.get("AI_FALLBACK_OUTBOUND", "warp-out").strip() or "warp-out"
     ai_outbound_obj: dict[str, Any] | None = None
+    optional_ai_tag: str | None = None
     if ai_proxy_uri:
         ai_outbound_obj = parse_proxy_uri(ai_proxy_uri, tag="proxy-ai")
-        ai_target_tag = "proxy-ai"
-    else:
-        ai_target_tag = ai_fallback_mode
+        optional_ai_tag = "proxy-ai"
 
     client = SuiClient(sui_url, user, password)
     client.wait_and_login()
@@ -966,6 +1097,10 @@ def cmd_provision_sui(args: argparse.Namespace) -> int:
             cur_cfg = json.loads(cur_cfg)
         except Exception:
             cur_cfg = {}
+    if not isinstance(cur_cfg, dict):
+        cur_cfg = {}
+
+    core_was_broken = _sui_core_objects_missing(outbounds, endpoints)
 
     # 1. Сохраняем outbounds (direct и опциональный proxy-ai)
     _upsert_object(client, "outbounds", outbounds, direct_outbound_obj)
@@ -974,13 +1109,12 @@ def cmd_provision_sui(args: argparse.Namespace) -> int:
     elif args.clear_proxy:
         old_proxy = _find_by_tag(outbounds, "proxy-ai")
         if old_proxy and "id" in old_proxy:
-            # Сначала переключим правило ИИ с proxy-ai на резервный выход, затем удалим outbound
-            if isinstance(cur_cfg, dict) and _patch_ai_outbound_in_existing_config(cur_cfg, ai_target_tag):
-                client.save("config", "set", cur_cfg)
             client.save("outbounds", "del", {"id": old_proxy["id"]})
 
-    # 2. Сохраняем endpoint Cloudflare WARP
+    # 2. Сохраняем endpoints Cloudflare WARP (warp-out + отдельный warp-google для Gemini)
     _upsert_object(client, "endpoints", endpoints, warp_endpoint_obj)
+    warp_google_endpoint_obj = build_warp_google_endpoint(google_env)
+    _upsert_object(client, "endpoints", endpoints, warp_google_endpoint_obj)
 
     # 3. Сохраняем TUN inbound для приёма трафика из amneziawg-ui
     # В S-UI повторный save("inbounds", "edit") для активного auto_redirect вызывает ошибку
@@ -988,27 +1122,78 @@ def cmd_provision_sui(args: argparse.Namespace) -> int:
     existing_tun = _find_by_tag(inbounds, "awg-tun-in")
     if existing_tun is None:
         client.save("inbounds", "new", tun_inbound_obj)
-    elif args.reset_rules and "id" in existing_tun:
-        client.save("inbounds", "del", {"id": existing_tun["id"]})
-        client.save("inbounds", "new", tun_inbound_obj)
 
     # 4. Сохраняем или аккуратно обновляем конфиг маршрутизации и DNS
-    if args.reset_rules or not isinstance(cur_cfg, dict) or _config_is_uninitialized(cur_cfg):
-        new_cfg = _build_default_sui_config(ai_outbound_tag=ai_target_tag, ru_outbound_tag="warp-out")
-        client.save("config", "set", new_cfg)
-    else:
-        if _patch_ai_outbound_in_existing_config(cur_cfg, ai_target_tag):
-            client.save("config", "set", cur_cfg)
+    block_doh = str(env.get("SUI_BLOCK_DOH_DOT", "0")).strip().lower() in ("1", "true", "yes", "on")
+    vpn_env = env_read_all(os.path.join(os.path.dirname(os.path.abspath(args.env_file)), "vpn.env"))
+    if not vpn_env.get("AWG_DOCKER_SUBNET"):
+        vpn_env_path = "/etc/kaskad/vpn.env"
+        if os.path.isfile(vpn_env_path):
+            vpn_env = env_read_all(vpn_env_path)
+    agh_server, awgnet_cidr, ru_dns_tag = _adguard_dns_params(env, vpn_env)
 
-    client.restart_sb()
-    time.sleep(1.5)
-    st = client.status()
-    sb_info = st.get("singbox") if isinstance(st.get("singbox"), dict) else {}
-    running = sb_info.get("running", True)
-    if not running:
-        print("Предупреждение: ядро sing-box в S-UI не подтвердило статус running — проверьте 'kaskad routing logs'.", file=sys.stderr)
+    adguard_enabled = bool(agh_server)
+    force_dns_refresh = args.reset_rules or (
+        adguard_enabled
+        and not _config_is_uninitialized(cur_cfg)
+        and json.dumps(cur_cfg.get("dns") or {}).find('"tag": "adguard"') < 0
+    )
+
+    needs_full_config = (
+        args.reset_rules
+        or force_dns_refresh
+        or core_was_broken
+        or _config_needs_kaskad_reapply(cur_cfg, adguard_enabled=adguard_enabled)
+    )
+
+    if needs_full_config:
+        new_cfg = build_vpn_routing_sui_config(
+            ai_outbound_tag=optional_ai_tag,
+            ru_outbound_tag="warp-out",
+            block_doh_dot=block_doh,
+            adguard_server=agh_server,
+            awgnet_cidr=awgnet_cidr,
+            ru_dns_server_tag=ru_dns_tag,
+        )
+        running = _save_routing_config_and_restart(client, new_cfg)
+        if not running:
+            print(
+                "sing-box не поднялся после применения конфигурации — повторная попытка.",
+                file=sys.stderr,
+            )
+            running = _save_routing_config_and_restart(client, new_cfg)
+    elif optional_ai_tag and _patch_ai_outbound_in_existing_config(cur_cfg, optional_ai_tag):
+        running = _save_routing_config_and_restart(client, cur_cfg)
     else:
-        print(f"Конфигурация S-UI успешно применена (.ru -> warp-out, AI -> {ai_target_tag}, остальное -> direct).")
+        client.restart_sb()
+        time.sleep(1.5)
+        running = _singbox_is_running(client)
+
+    if not running:
+        new_cfg = build_vpn_routing_sui_config(
+            ai_outbound_tag=optional_ai_tag,
+            ru_outbound_tag="warp-out",
+            block_doh_dot=block_doh,
+            adguard_server=agh_server,
+            awgnet_cidr=awgnet_cidr,
+            ru_dns_server_tag=ru_dns_tag,
+        )
+        running = _save_routing_config_and_restart(client, new_cfg)
+    if not running:
+        print(
+            "Предупреждение: ядро sing-box в S-UI не подтвердило статус running — проверьте 'kaskad routing logs'.",
+            file=sys.stderr,
+        )
+        return 1
+    else:
+        ai_note = f", OpenAI/… -> {optional_ai_tag}" if optional_ai_tag else ""
+        doh_note = ", DoH/DoT блок включён" if block_doh else ", DoH/DoT не блокируется"
+        agh_note = ""
+        if agh_server:
+            agh_note = f", DNS -> adguard ({agh_server}), .ru DNS -> {ru_dns_tag}"
+        print(
+            f"Конфигурация S-UI применена (Gemini -> warp-google, Google/ru -> warp-out{ai_note}, final -> direct{doh_note}{agh_note})."
+        )
     return 0
 
 
@@ -1020,6 +1205,23 @@ def cmd_parse_proxy(args: argparse.Namespace) -> int:
         return 1
     print(json.dumps(parsed, ensure_ascii=False, indent=2))
     return 0
+
+
+def cmd_check_singbox(args: argparse.Namespace) -> int:
+    env = env_read_all(args.env_file)
+    user = env.get("SUI_USER", "admin")
+    password = env.get("SUI_PLAIN_PASSWORD", "")
+    if not password:
+        print("Не задан пароль S-UI в routing.env.", file=sys.stderr)
+        return 1
+
+    client = SuiClient(args.sui_url, user, password)
+    try:
+        client.wait_and_login(retries=8, delay=0.75)
+    except Exception as exc:
+        print(f"{exc}", file=sys.stderr)
+        return 1
+    return 0 if _singbox_is_running(client) else 1
 
 
 def cmd_test_outbounds(args: argparse.Namespace) -> int:
@@ -1034,7 +1236,7 @@ def cmd_test_outbounds(args: argparse.Namespace) -> int:
     client.wait_and_login(retries=5, delay=0.8)
     state = client.load_all()
 
-    tags = ["direct", "warp-out"]
+    tags = ["direct", "warp-out", "warp-google"]
     if _find_by_tag(state.get("outbounds"), "proxy-ai"):
         tags.append("proxy-ai")
 
@@ -1067,12 +1269,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_sui.add_argument("--sui-url", required=True)
     p_sui.add_argument("--reset-rules", action="store_true")
     p_sui.add_argument("--clear-proxy", action="store_true")
+    p_sui.add_argument(
+        "--warp-google-env-file",
+        default="",
+        help="Путь к warp-google.env (второй профиль WARP для Gemini); по умолчанию рядом с routing.env",
+    )
     p_sui.set_defaults(func=cmd_provision_sui)
 
     p_test = sub.add_parser("test-outbounds")
     p_test.add_argument("--env-file", required=True)
     p_test.add_argument("--sui-url", required=True)
     p_test.set_defaults(func=cmd_test_outbounds)
+
+    p_health = sub.add_parser("check-singbox")
+    p_health.add_argument("--env-file", required=True)
+    p_health.add_argument("--sui-url", required=True)
+    p_health.set_defaults(func=cmd_check_singbox)
 
     return p
 

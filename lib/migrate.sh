@@ -74,7 +74,7 @@ _import_amnezia_data_from_dir() {
     fi
 
     # Удаляем служебные папки метаданных kaskad перед копированием в /etc/amnezia
-    rm -rf "${src_dir}/_kaskad_meta" "${src_dir}/_kaskad_sui_db" 2>/dev/null || true
+    rm -rf "${src_dir}/_kaskad_meta" "${src_dir}/_kaskad_sui_db" "${src_dir}/_kaskad_adguard_conf" "${src_dir}/_kaskad_adguard_work" 2>/dev/null || true
 
     log_info "Останавливаю AmneziaWG UI перед восстановлением данных..."
     (
@@ -117,6 +117,44 @@ _export_sui_db_to_dir() {
 }
 
 # Восстанавливает БД S-UI (/app/db) из _kaskad_sui_db в том kaskad_sui_db
+_export_adguard_volumes_to_dir() {
+    local dest_root="$1"
+    command -v docker &>/dev/null || return 0
+    [[ "$(env_get "$ROUTING_ENV_FILE" "AGH_ENABLED" "0")" == "1" ]] || return 0
+
+    local conf_dst="${dest_root}/_kaskad_adguard_conf"
+    local work_dst="${dest_root}/_kaskad_adguard_work"
+    if docker volume inspect "$KASKAD_ADGUARD_CONF_VOLUME" &>/dev/null; then
+        mkdir -p "$conf_dst"
+        docker run --rm -v "${KASKAD_ADGUARD_CONF_VOLUME}:/src:ro" -v "${conf_dst}:/dst" alpine:3.20 \
+            sh -c 'cp -a /src/. /dst/' 2>/dev/null || true
+    fi
+    if docker volume inspect "$KASKAD_ADGUARD_WORK_VOLUME" &>/dev/null; then
+        mkdir -p "$work_dst"
+        docker run --rm -v "${KASKAD_ADGUARD_WORK_VOLUME}:/src:ro" -v "${work_dst}:/dst" alpine:3.20 \
+            sh -c 'cp -a /src/. /dst/' 2>/dev/null || true
+    fi
+}
+
+_import_adguard_volumes_from_dir() {
+    local src_root="$1"
+    local conf_src="${src_root}/_kaskad_adguard_conf"
+    local work_src="${src_root}/_kaskad_adguard_work"
+    [[ -f "${conf_src}/AdGuardHome.yaml" ]] || return 0
+
+    ensure_adguard_docker_volumes
+    if adguard_is_running; then
+        (cd "$ADGUARD_RUNTIME_DIR" && docker_compose_cmd stop) >/dev/null 2>&1 || docker stop "$KASKAD_ADGUARD_CONTAINER" >/dev/null 2>&1 || true
+    fi
+
+    docker run --rm -v "${conf_src}:/src:ro" -v "${KASKAD_ADGUARD_CONF_VOLUME}:/dst" alpine:3.20 \
+        sh -c 'rm -rf /dst/* && cp -a /src/. /dst/' 2>/dev/null || log_warn "Не удалось восстановить том ${KASKAD_ADGUARD_CONF_VOLUME}."
+    if [[ -d "$work_src" ]]; then
+        docker run --rm -v "${work_src}:/src:ro" -v "${KASKAD_ADGUARD_WORK_VOLUME}:/dst" alpine:3.20 \
+            sh -c 'rm -rf /dst/* && cp -a /src/. /dst/' 2>/dev/null || true
+    fi
+}
+
 _import_sui_db_from_dir() {
     local src_root="$1"
     local sui_src="${src_root}/_kaskad_sui_db"
@@ -164,6 +202,7 @@ migrate_create_local_backup() {
     log_info "Экспортирую данные /etc/amnezia..."
     _export_amnezia_data_to_dir "$stage_dir"
     _export_sui_db_to_dir "$stage_dir"
+    _export_adguard_volumes_to_dir "$stage_dir"
 
     # Сохраняем копию конфигов /etc/kaskad в _kaskad_meta внутри архива
     if [[ -d "$KASKAD_ETC" ]]; then
@@ -269,6 +308,10 @@ migrate_restore_archive() {
         has_sui_bkp=1
         log_info "Восстанавливаю базу данных правил S-UI (s-ui.db)..."
         _import_sui_db_from_dir "$extract_dir"
+    fi
+    if [[ -f "${extract_dir}/_kaskad_adguard_conf/AdGuardHome.yaml" ]]; then
+        log_info "Восстанавливаю конфигурацию AdGuard Home..."
+        _import_adguard_volumes_from_dir "$extract_dir"
     fi
 
     # Если VPN-стек ещё не настроен на этом сервере — запускаем базовую настройку
@@ -500,6 +543,7 @@ migrate_ssh_interactive() {
     _export_amnezia_data_to_dir "${stage_dir}/amnezia_data"
     if [[ "$migrate_routing" -eq 1 ]]; then
         _export_sui_db_to_dir "${stage_dir}/amnezia_data"
+        _export_adguard_volumes_to_dir "${stage_dir}/amnezia_data"
         cp -f "$ROUTING_ENV_FILE" "${stage_dir}/etc_kaskad/routing.env"
         chmod 600 "${stage_dir}/etc_kaskad/routing.env"
     fi
