@@ -297,6 +297,9 @@ vpn_apply() {
     fi
 
     vpn_sync_local_bot_credentials
+    if declare -F bot_sync_panel_with_vpn_mode &>/dev/null; then
+        bot_sync_panel_with_vpn_mode || true
+    fi
     if declare -F routing_reapply_if_enabled &>/dev/null; then
         routing_reapply_if_enabled || true
     fi

@@ -210,6 +210,41 @@ pathlib.Path(out_path).write_text(cleaned, encoding="utf-8", newline="\n")
 PY
 }
 
+# Когда панель VPN в local/public, бот на том же VPS должен ходить в awgnet, а не в внешний HTTPS.
+bot_sync_panel_with_vpn_mode() {
+    [[ -f "$BOT_ENV_FILE" ]] || return 0
+    vpn_is_installed || return 0
+
+    local mode
+    mode=$(env_get "$VPN_ENV_FILE" "WEB_UI_MODE" "public")
+    [[ "$mode" == "caddy" ]] && return 0
+
+    local bot_local panel_url need=0
+    bot_local=$(env_get "$BOT_ENV_FILE" "BOT_PANEL_LOCAL" "1")
+    panel_url=$(env_get "$BOT_ENV_FILE" "PANEL_URL" "")
+
+    [[ "$bot_local" != "1" ]] && need=1
+    [[ "$panel_url" != "http://amneziawg-ui:54845" ]] && need=1
+    [[ "$need" -eq 0 ]] && return 0
+
+    log_info "Панель VPN в режиме «${mode}»: переключаю Telegram-бота на локальный доступ (Docker awgnet)..."
+    env_set "$BOT_ENV_FILE" "BOT_PANEL_LOCAL" "1"
+    env_set "$BOT_ENV_FILE" "PANEL_URL" "http://amneziawg-ui:54845"
+    env_set "$BOT_ENV_FILE" "PANEL_SSL_VERIFY" "false"
+    env_set "$BOT_ENV_FILE" "BOT_EXTRA_HOST" ""
+
+    local user plain_pass
+    user=$(env_get "$VPN_ENV_FILE" "WEB_UI_USER" "admin")
+    plain_pass=$(env_get "$VPN_ENV_FILE" "WEB_UI_PLAIN_PASSWORD" "")
+    [[ -n "$user" ]] && env_set "$BOT_ENV_FILE" "PANEL_USER" "$user"
+    [[ -n "$plain_pass" ]] && env_set "$BOT_ENV_FILE" "PANEL_PASSWORD" "$plain_pass"
+
+    if bot_is_installed; then
+        bot_apply 0
+    fi
+    log_ok "Telegram-бот использует локальную панель AmneziaWG UI."
+}
+
 bot_apply() {
     local do_build="${1:-1}"
     ensure_base_packages
