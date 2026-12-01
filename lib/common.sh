@@ -82,6 +82,12 @@ ensure_kaskad_dirs() {
     chmod 700 "$KASKAD_ETC" "$KASKAD_RUNTIME" "$VPN_RUNTIME_DIR" "$BOT_RUNTIME_DIR" "$ROUTING_RUNTIME_DIR" "$ADGUARD_RUNTIME_DIR" 2>/dev/null || true
 }
 
+# git reset/pull может снять +x у bin/kaskad (режим 100644 в индексе).
+kaskad_fix_executable_bits() {
+    [[ -f "${KASKAD_HOME}/bin/kaskad" ]] && chmod +x "${KASKAD_HOME}/bin/kaskad"
+    [[ -f "${KASKAD_HOME}/install.sh" ]] && chmod +x "${KASKAD_HOME}/install.sh"
+}
+
 # --- БЕЗОПАСНОЕ ЧТЕНИЕ И ЗАПИСЬ KEY=VALUE БЕЗ EVAL/SOURCE ---
 
 env_get() {

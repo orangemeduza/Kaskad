@@ -63,7 +63,9 @@ fi
 # Удаляем возможные CRLF на случай копирования файлов с Windows без git
 find "$KASKAD_HOME/bin" "$KASKAD_HOME/lib" "$KASKAD_HOME/templates" "$KASKAD_HOME/install.sh" -type f -exec sed -i 's/\r$//' {} + 2>/dev/null || true
 
-chmod +x "${KASKAD_HOME}/bin/kaskad" "${KASKAD_HOME}/install.sh"
+# shellcheck source=lib/common.sh
+source "${KASKAD_HOME}/lib/common.sh"
+kaskad_fix_executable_bits
 
 # Удаляем устаревшую команду gokaskad и старую копию скрипта в /usr/local/bin/kaskad, ставим симлинк
 rm -f /usr/local/bin/gokaskad

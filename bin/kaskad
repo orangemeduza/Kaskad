@@ -175,7 +175,7 @@ kaskad_self_update() {
         log_info "Обновляю репозиторий в ${KASKAD_HOME}..."
         git -C "$KASKAD_HOME" fetch --all --prune
         git -C "$KASKAD_HOME" reset --hard "@{u}" || git -C "$KASKAD_HOME" pull --ff-only
-        chmod +x "${KASKAD_HOME}/bin/kaskad" "${KASKAD_HOME}/install.sh"
+        kaskad_fix_executable_bits
         ln -sf "${KASKAD_HOME}/bin/kaskad" /usr/local/bin/kaskad
         log_ok "Код Kaskad обновлён (настройки в ${KASKAD_ETC} сохранены)."
 
