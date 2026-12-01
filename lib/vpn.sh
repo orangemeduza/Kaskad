@@ -66,11 +66,8 @@ EOF
         agh_doh=$(env_get "$ROUTING_ENV_FILE" "AGH_DOH_ENABLED" "0")
     fi
 
-    local need_caddy=0
-    [[ "$mode" == "caddy" ]] && need_caddy=1
-    [[ "$sui_mode" == "caddy" && -n "$sui_domain" ]] && need_caddy=1
-    [[ "$(env_get "$ROUTING_ENV_FILE" "AGH_ENABLED" "0")" == "1" && "$agh_mode" == "caddy" && -n "$agh_domain" ]] && need_caddy=1
-    [[ "$agh_doh" == "1" && -n "$agh_domain" ]] && need_caddy=1
+    local need_caddy
+    need_caddy=$(vpn_compute_need_caddy)
 
     # Caddyfile при режиме caddy (для AmneziaWG UI и/или S-UI)
     if [[ "$need_caddy" -eq 1 ]]; then
@@ -132,7 +129,11 @@ else:
 
 pathlib.Path(out_path).write_text("\n".join(blocks), encoding="utf-8", newline="\n")
 PY
+    else
+        rm -f "${VPN_RUNTIME_DIR}/Caddyfile"
     fi
+
+    kaskad_reconcile_system_caddy "$need_caddy"
 
     local awg_ip=""
     if kaskad_awgnet_supports_static_ip; then
@@ -289,6 +290,12 @@ vpn_apply() {
         docker_compose_cmd up -d --remove-orphans
     )
 
+    local need_caddy
+    need_caddy=$(vpn_compute_need_caddy)
+    if [[ "$need_caddy" -eq 1 ]] && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$KASKAD_CADDY_CONTAINER"; then
+        docker restart "$KASKAD_CADDY_CONTAINER" >/dev/null 2>&1 && log_info "Контейнер ${KASKAD_CADDY_CONTAINER} перезапущен (применён Caddyfile)."
+    fi
+
     vpn_sync_local_bot_credentials
     if declare -F routing_reapply_if_enabled &>/dev/null; then
         routing_reapply_if_enabled || true
@@ -357,6 +364,7 @@ vpn_configure_interactive() {
             log_error "Укажите корректное доменное имя (например panel.example.com)."
         done
     else
+        domain=""
         while true; do
             prompt_input web_port "Внешний TCP-порт веб-панели" "$prev_web_port"
             is_valid_port "$web_port" && break
@@ -441,6 +449,7 @@ vpn_configure_flags() {
         [[ -z "$domain" ]] && die "Для --web-mode caddy требуется --domain <fqdn>."
     else
         is_valid_port "$web_port" || die "Некорректный --web-port: $web_port"
+        domain=""
     fi
 
     if [[ -z "$plain_pass" ]]; then

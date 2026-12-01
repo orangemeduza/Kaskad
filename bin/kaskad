@@ -27,6 +27,8 @@ source "${KASKAD_HOME}/lib/ufw.sh"
 source "${KASKAD_HOME}/lib/fail2ban.sh"
 # shellcheck source=../lib/bridge.sh
 source "${KASKAD_HOME}/lib/bridge.sh"
+# shellcheck source=../lib/caddy.sh
+source "${KASKAD_HOME}/lib/caddy.sh"
 # shellcheck source=../lib/vpn.sh
 source "${KASKAD_HOME}/lib/vpn.sh"
 # shellcheck source=../lib/adguard.sh
