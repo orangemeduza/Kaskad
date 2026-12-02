@@ -18,6 +18,8 @@ UA = (
 GEMINI_URL = "https://gemini.google.com/app"
 YOUTUBE_URL = "https://www.youtube.com/"
 TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
+# EU consent interstitial (NL и др.) без этого не отдаёт ytcfg / INNERTUBE_* .
+YOUTUBE_CONSENT_COOKIE = "CONSENT=YES+; SOCS=CAI"
 
 
 def _sh_quote(s: str) -> str:
@@ -108,10 +110,10 @@ def curl_client_path(
         if ips:
             resolve_args = ["--resolve", f"{host}:{port}:{ips[0]}", *resolve_args]
 
-    extra = " ".join(resolve_args)
+    extra = " ".join(_sh_quote(a) for a in resolve_args)
     script = (
         _client_path_prefix()
-        + f"curl -4 -sS --max-time {int(timeout)} -A {_sh_quote(UA)} {extra} {_sh_quote(url)}"
+        + f"curl -4 -sS -L --max-time {int(timeout)} -A {_sh_quote(UA)} {extra} {_sh_quote(url)}"
     )
     r = _nsenter(awg_container, script, timeout=timeout + 15)
     return r.returncode, r.stdout, r.stderr
@@ -143,13 +145,46 @@ def parse_gemini(html: str) -> dict[str, object]:
     return out
 
 
+def _first_country_code(matches: list[str]) -> str | None:
+    for m in matches:
+        if re.fullmatch(r"[A-Za-z]{2}", m):
+            return m.upper()
+    return None
+
+
 def parse_youtube_gl(html: str) -> dict[str, object]:
-    gl = re.findall(r'"INNERTUBE_CONTEXT_GL":"([^"]+)"', html)
-    hl = re.findall(r'"INNERTUBE_CONTEXT_HL":"([^"]+)"', html)
+    low = html.lower()
+    consent_wall = "consent.youtube.com" in low or "before you continue" in low
+    if consent_wall:
+        return {"gl": None, "hl": None, "all_gl": [], "error": "страница consent YouTube (нет региона)"}
+
+    gl_m = re.findall(r'"INNERTUBE_CONTEXT_GL":"([^"]+)"', html)
+    hl_m = re.findall(r'"INNERTUBE_CONTEXT_HL":"([^"]+)"', html)
+    gl = _first_country_code(gl_m)
+    hl = hl_m[0] if hl_m else None
+
+    if gl is None:
+        gl = _first_country_code(re.findall(r'"GL":"([^"]+)"', html))
+    if hl is None:
+        hl_m2 = re.findall(r'"HL":"([^"]+)"', html)
+        if hl_m2:
+            hl = hl_m2[0]
+
+    if gl is None:
+        gl = _first_country_code(re.findall(r'"gl"\s*:\s*"([A-Za-z]{2})"', html))
+
+    if gl is None and len(html) < 2048:
+        return {
+            "gl": None,
+            "hl": hl,
+            "all_gl": gl_m[:3],
+            "error": f"короткий ответ ({len(html)} байт), вероятен редирект без -L или блок",
+        }
+
     return {
-        "gl": gl[0] if gl else None,
-        "hl": hl[0] if hl else None,
-        "all_gl": gl[:3],
+        "gl": gl,
+        "hl": hl,
+        "all_gl": (gl_m or ([gl] if gl else []))[:3],
     }
 
 
@@ -258,13 +293,20 @@ def cmd_test_gemini_regions(args: argparse.Namespace) -> int:
             print("  WARN: не удалось получить реальный A gemini.google.com для DoH-sim")
 
     # --- YouTube (через правила Google → warp-out) ---
-    rc, yt_body, yt_err = curl_client_path(awg, YOUTUBE_URL, timeout=28)
+    rc, yt_body, yt_err = curl_client_path(
+        awg,
+        YOUTUBE_URL,
+        extra_args=["-b", YOUTUBE_CONSENT_COOKIE],
+        timeout=28,
+    )
     if rc != 0:
         print(f"  WARN: YouTube HTTP: {yt_err.strip() or rc}")
     else:
         yt = parse_youtube_gl(yt_body)
         gl = yt.get("gl")
         print(f"  YouTube INNERTUBE_CONTEXT_GL: {gl!s} (hl={yt.get('hl')})")
+        if yt.get("error"):
+            print(f"    ({yt['error']})")
         if gl == "RU":
             print("    (GL=RU — для YouTube это может быть ожидаемо; для Gemini смотрите строку выше)")
 
