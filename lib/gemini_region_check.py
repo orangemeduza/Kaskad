@@ -20,6 +20,8 @@ YOUTUBE_URL = "https://www.youtube.com/"
 TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
 # EU consent interstitial (NL и др.) без этого не отдаёт ytcfg / INNERTUBE_* .
 YOUTUBE_CONSENT_COOKIE = "CONSENT=YES+; SOCS=CAI"
+# Mobile UA редиректит www → m; в netns клиента нет DNS для m.youtube.com без --resolve.
+YOUTUBE_REDIRECT_HOSTS = ("m.youtube.com", "consent.youtube.com")
 
 
 def _sh_quote(s: str) -> str:
@@ -89,6 +91,7 @@ def curl_client_path(
     extra_args: list[str] | None = None,
     timeout: int = 25,
     force_resolve_ip: str = "",
+    also_resolve_hosts: list[str] | None = None,
 ) -> tuple[int, str, str]:
     if not shutil.which("docker"):
         return 2, "", "docker не найден"
@@ -103,12 +106,19 @@ def curl_client_path(
     port = urlparse(url).port or (443 if url.startswith("https") else 80)
 
     resolve_args: list[str] = list(extra_args or [])
-    if force_resolve_ip:
+    if force_resolve_ip and host:
         resolve_args = ["--resolve", f"{host}:{port}:{force_resolve_ip}", *resolve_args]
-    elif host:
-        ips = resolve_client_path(awg_container, host)
-        if ips:
-            resolve_args = ["--resolve", f"{host}:{port}:{ips[0]}", *resolve_args]
+    else:
+        hosts: list[str] = []
+        if host:
+            hosts.append(host)
+        for h in also_resolve_hosts or []:
+            if h and h not in hosts:
+                hosts.append(h)
+        for h in hosts:
+            ips = resolve_client_path(awg_container, h)
+            if ips:
+                resolve_args.extend(["--resolve", f"{h}:{port}:{ips[0]}"])
 
     extra = " ".join(_sh_quote(a) for a in resolve_args)
     script = (
@@ -297,6 +307,7 @@ def cmd_test_gemini_regions(args: argparse.Namespace) -> int:
         awg,
         YOUTUBE_URL,
         extra_args=["-b", YOUTUBE_CONSENT_COOKIE],
+        also_resolve_hosts=list(YOUTUBE_REDIRECT_HOSTS),
         timeout=28,
     )
     if rc != 0:
