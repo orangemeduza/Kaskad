@@ -31,6 +31,11 @@ except ImportError:
         ensure_extra_warp_rules,
     )
 
+try:
+    from gemini_region_check import cmd_test_gemini_regions
+except ImportError:
+    from lib.gemini_region_check import cmd_test_gemini_regions  # type: ignore[no-redef]
+
 CF_WARP_API_BASE = "https://api.cloudflareclient.com/v0a2158"
 CF_DEFAULT_PUBKEY = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
 CF_DEFAULT_HOST = "162.159.192.1"
@@ -1285,6 +1290,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_health.add_argument("--env-file", required=True)
     p_health.add_argument("--sui-url", required=True)
     p_health.set_defaults(func=cmd_check_singbox)
+
+    p_gemini = sub.add_parser("test-gemini-regions")
+    p_gemini.add_argument("--awg-container", default="amneziawg-ui")
+    p_gemini.add_argument("--skip-doh-sim", action="store_true")
+    p_gemini.set_defaults(func=cmd_test_gemini_regions)
 
     return p
 

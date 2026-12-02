@@ -607,6 +607,20 @@ routing_warp_regen_cli() {
     fi
 }
 
+routing_test_gemini_cli() {
+    routing_is_installed || die "Модуль маршрутизации не установлен."
+    routing_is_running || die "Контейнер ${KASKAD_SUI_CONTAINER} не запущен."
+    routing_is_enabled || log_warn "Перехват VPN выключен — table 200 может быть пустой; включите: kaskad routing enable"
+    vpn_is_installed || die "VPN (AmneziaWG UI) не установлен — некуда слать трафик как у клиентов."
+    command -v docker &>/dev/null || die "docker не найден."
+    docker ps --format '{{.Names}}' | grep -qx "${KASKAD_AWG_CONTAINER}" \
+        || die "Контейнер ${KASKAD_AWG_CONTAINER} не запущен."
+
+    echo ""
+    py3_cmd "${KASKAD_HOME}/lib/routing_provision.py" test-gemini-regions \
+        --awg-container "${KASKAD_AWG_CONTAINER}"
+}
+
 routing_test_cli() {
     routing_is_installed || die "Модуль маршрутизации не установлен."
     routing_is_running || die "Контейнер ${KASKAD_SUI_CONTAINER} не запущен."
@@ -947,9 +961,10 @@ routing_menu() {
         echo -e "  4) Задать / сменить прокси для нейросетей (vless / socks5 / ss / trojan / hy2)"
         echo -e "  5) Перевыпустить аккаунт Cloudflare WARP / привязать ключ WARP+"
         echo -e "  6) Проверить работу выходных каналов (Direct / WARP / Proxy AI)"
-        echo -e "  7) Перезапустить контейнер S-UI"
-        echo -e "  8) Показать последние логи S-UI / sing-box"
-        echo -e "  9) ${GREEN}AdGuard Home${NC} (установить / отключить фильтрующий DNS)"
+        echo -e "  7) ${GREEN}Проверка региона Gemini и YouTube (путь клиента VPN)${NC}"
+        echo -e "  8) Перезапустить контейнер S-UI"
+        echo -e "  9) Показать последние логи S-UI / sing-box"
+        echo -e " 10) ${GREEN}AdGuard Home${NC} (установить / отключить фильтрующий DNS)"
         echo -e "  0) Назад в главное меню"
         echo -e "──────────────────────────────────────────────────────────────"
         local choice=""
@@ -991,6 +1006,11 @@ routing_menu() {
                 pause_enter
                 ;;
             7)
+                echo ""
+                routing_test_gemini_cli || true
+                pause_enter
+                ;;
+            8)
                 routing_is_installed || { log_warn "S-UI не установлен."; pause_enter; continue; }
                 (cd "$ROUTING_RUNTIME_DIR" && docker_compose_cmd restart)
                 sleep 1
@@ -998,13 +1018,13 @@ routing_menu() {
                 log_ok "Контейнер S-UI перезапущен."
                 pause_enter
                 ;;
-            8)
+            9)
                 routing_is_installed || { log_warn "S-UI не установлен."; pause_enter; continue; }
                 echo ""
                 (cd "$ROUTING_RUNTIME_DIR" && docker_compose_cmd logs --tail=60)
                 pause_enter
                 ;;
-            9)
+            10)
                 echo ""
                 if adguard_is_enabled && adguard_is_running; then
                     adguard_print_summary
@@ -1058,6 +1078,9 @@ routing_cli() {
         test|check)
             routing_test_cli
             ;;
+        test-gemini|test-gemini-regions|gemini)
+            routing_test_gemini_cli
+            ;;
         status)
             routing_print_summary
             if routing_is_installed && command -v docker &>/dev/null; then
@@ -1089,7 +1112,7 @@ routing_cli() {
             routing_provision_sui_cli "$@"
             ;;
         *)
-            die "Неизвестная команда routing: ${subcmd}. Доступно: menu, install, enable, disable, set-proxy, warp-regen, provision, repair, test, status, restart, stop, logs"
+            die "Неизвестная команда routing: ${subcmd}. Доступно: menu, install, enable, disable, set-proxy, warp-regen, provision, repair, test, test-gemini, status, restart, stop, logs"
             ;;
     esac
 }

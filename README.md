@@ -141,6 +141,7 @@ kaskad routing enable | disable                # Включить / отключ
 kaskad routing set-proxy <URI|off>             # Задать / сменить прокси для нейросетей (proxy-ai)
 kaskad routing warp-regen [--license <KEY>]    # Перевыпустить профиль WARP или привязать ключ WARP+
 kaskad routing test                            # Проверить выходные каналы (direct / warp-out / proxy-ai)
+kaskad routing test-gemini                     # Регион Gemini/YouTube через путь клиента (table 200 → S-UI)
 kaskad routing status | restart | stop | logs [N]
 kaskad adguard install                         # AdGuard Home + DNS в sing-box (.ru через AGH)
 kaskad adguard disable | status | restart | logs [N]
@@ -193,6 +194,7 @@ kaskad/
 │   ├── routing.sh                     # Модуль маршрутизации клиентов через S-UI (sing-box) и WARP
 │   ├── routing_provision.py           # WARP / WARP+, warp-google, provision S-UI API
 │   ├── sui_routing_policy.py          # Маршруты sing-box (Gemini, Google, RU, DNS, QUIC)
+│   ├── gemini_region_check.py         # Smoke: регион Gemini / YouTube через table 200 (как VPN-клиент)
 │   ├── bot.sh                         # Модуль Telegram-бота + автоопределение SERVER_ID
 │   └── migrate.sh                     # Локальные AES-256 бэкапы, restore из .zip и SSH-миграция
 ├── templates/

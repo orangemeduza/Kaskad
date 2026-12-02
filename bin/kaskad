@@ -112,7 +112,7 @@ Kaskad — универсальная платформа: Каскадный м�
   kaskad routing set-proxy <URI|off>             Указать или убрать прокси для нейросетей (proxy-ai)
   kaskad routing warp-regen [--license <KEY>]    Пересоздать аккаунт Cloudflare WARP / привязать WARP+
   kaskad routing provision | repair [--no-reset-rules]  Восстановить outbounds/WARP и политику sing-box
-  kaskad routing test | status | restart | stop | logs [N]
+  kaskad routing test | test-gemini | status | restart | stop | logs [N]
 
   # 5b. AdGuard Home (фильтрующий DNS для VPN-клиентов через S-UI)
   kaskad adguard install [--no-reset-sui]   Развернуть AGH + DNS .ru/final -> AdGuard (вариант Б)

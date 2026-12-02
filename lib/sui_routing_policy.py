@@ -19,6 +19,8 @@ ROSGEO_GEOIP_RU = "https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geoip/rele
 GEMINI_DOMAIN_SUFFIXES = [
     "gemini.google",
     "gemini.google.com",
+    "geminiweb-pa.clients6.google.com",
+    "waa-pa.clients6.google.com",
     "bard.google.com",
     "aistudio.google.com",
     "makersuite.google.com",
@@ -38,6 +40,30 @@ GEMINI_DOMAIN_SUFFIXES = [
     "idx.dev",
     "jules.google.com",
     "opal.withgoogle.com",
+]
+
+# Точные хосты Gemini для route-options override_address:
+# если клиент резолвил домен через DoH/Private DNS и пришёл на сырой IPv4 (142.251.x.x),
+# sing-box подменяет destination на домен из SNI ДО action=resolve (ipv6_only) -> уходит по IPv6 warp-google.
+GEMINI_OVERRIDE_DOMAINS = [
+    "gemini.google.com",
+    "gemini.google",
+    "geminiweb-pa.clients6.google.com",
+    "waa-pa.clients6.google.com",
+    "alkalimakersuite-pa.clients6.google.com",
+    "generativelanguage.googleapis.com",
+    "proactivebackend-pa.googleapis.com",
+    "robinfrontend-pa.googleapis.com",
+    "geller-pa.googleapis.com",
+    "assistant-s3-pa.googleapis.com",
+    "aistudio.google.com",
+    "makersuite.google.com",
+    "bard.google.com",
+    "notebooklm.google.com",
+    "labs.google",
+    "ai.google.dev",
+    "deepmind.google",
+    "jules.google.com",
 ]
 
 GEMINI_RULE_SETS = ["geosite-google-gemini"]
@@ -427,6 +453,17 @@ def build_vpn_routing_sui_config(
         )
         route_rules.append(
             {"action": "route", "rule_set": OPTIONAL_AI_RULE_SETS, "outbound": ai_outbound_tag}
+        )
+
+    # При DoH/Private DNS клиент приходит на сырой IPv4 (142.251.x.x):
+    # route-options override_address возвращает FQDN по SNI, чтобы следующий action=resolve (ipv6_only) сработал.
+    for host in GEMINI_OVERRIDE_DOMAINS:
+        route_rules.append(
+            {
+                "action": "route-options",
+                "domain": [host],
+                "override_address": host,
+            }
         )
 
     route_rules.extend(
