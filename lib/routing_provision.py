@@ -1209,7 +1209,7 @@ def cmd_provision_sui(args: argparse.Namespace) -> int:
         if agh_server:
             agh_note = f", DNS -> adguard ({agh_server}), .ru DNS -> {ru_dns_tag}"
         print(
-            f"Конфигурация S-UI применена (Gemini -> warp-google, Google/ru -> warp-out{ai_note}, final -> direct{doh_note}{agh_note})."
+            f"Конфигурация S-UI применена (Google+Gemini -> warp-google, YouTube -> direct, ru -> warp-out{ai_note}, final -> direct{doh_note}{agh_note})."
         )
     return 0
 

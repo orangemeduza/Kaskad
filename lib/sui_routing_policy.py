@@ -72,11 +72,17 @@ GEMINI_OVERRIDE_DOMAINS = [
     "deepmind.google",
     "jules.google.com",
     "www.google.com",
+    "google.com",
+    "google.nl",
+    "google.ru",
     "accounts.google.com",
     "ogs.google.com",
     "consent.google.com",
     "apis.google.com",
     "recaptcha.net",
+    "www.recaptcha.net",
+    "www.gstatic.com",
+    "gstatic.com",
 ]
 
 GEMINI_RULE_SETS = ["geosite-google-gemini"]
@@ -253,15 +259,15 @@ def build_vpn_routing_sui_config(
     ru_outbound_tag: str = "warp-out",
     gemini_outbound_tag: str = "warp-google",
     youtube_outbound_tag: str = "direct",
-    google_outbound_tag: str = "warp-out",
+    google_outbound_tag: str = "warp-google",
     block_doh_dot: bool = False,
     adguard_server: str | None = None,
     awgnet_cidr: str | None = None,
     ru_dns_server_tag: str = "cf-warp",
 ) -> dict[str, Any]:
-    """Политика: Gemini -> warp-google; Google -> warp-out; RU -> warp-out; final direct.
+    """Политика: Google+Gemini -> warp-google (единый IPv6); YouTube -> direct; RU -> warp-out; final direct.
     QUIC (UDP/443) для Google глушится. DoH/DoT по умолчанию НЕ блокируются (block_doh_dot=True — жёсткий режим).
-  With adguard_server: dns.final -> adguard; ru_dns_server_tag может быть adguard (вариант Б).
+    With adguard_server: dns.final -> adguard; ru_dns_server_tag может быть adguard (вариант Б).
     """
     extra_warp_rule = {
         "tag": "extra-warp",
@@ -520,13 +526,13 @@ def build_vpn_routing_sui_config(
             {
                 "action": "resolve",
                 "server": "cf-direct",
-                "strategy": "prefer_ipv6",
+                "strategy": "ipv6_only" if google_outbound_tag == gemini_outbound_tag else "prefer_ipv6",
                 "domain_suffix": GOOGLE_OTHER_SUFFIXES,
             },
             {
                 "action": "resolve",
                 "server": "cf-direct",
-                "strategy": "prefer_ipv6",
+                "strategy": "ipv6_only" if google_outbound_tag == gemini_outbound_tag else "prefer_ipv6",
                 "rule_set": GOOGLE_OTHER_RULE_SETS,
             },
             {"action": "route", "domain_suffix": GOOGLE_OTHER_SUFFIXES, "outbound": google_outbound_tag},
