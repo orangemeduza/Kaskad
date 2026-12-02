@@ -56,12 +56,37 @@ def awg_table200_ready(awg_container: str) -> tuple[bool, str]:
     return True, r.stdout.strip().splitlines()[0]
 
 
+_CLIENT_RULE_PREF = 90
+
+
+def _client_path_prefix() -> str:
+    return (
+        f"ip rule add pref {_CLIENT_RULE_PREF} from all lookup 200 2>/dev/null || true; "
+        f"trap 'ip rule del pref {_CLIENT_RULE_PREF} lookup 200 2>/dev/null || true' EXIT; "
+    )
+
+
+def resolve_client_path(awg_container: str, hostname: str, *, timeout: int = 12) -> list[str]:
+    if not shutil.which("dig"):
+        return []
+    script = (
+        _client_path_prefix()
+        + f"dig +short +time=4 A {hostname} @1.1.1.1 2>/dev/null | head -n 8"
+    )
+    r = _nsenter(awg_container, script, timeout=timeout + 10)
+    if r.returncode != 0:
+        return []
+    ips = [ln.strip() for ln in r.stdout.splitlines() if ln.strip() and "." in ln]
+    return ips
+
+
 def curl_client_path(
     awg_container: str,
     url: str,
     *,
     extra_args: list[str] | None = None,
     timeout: int = 25,
+    force_resolve_ip: str = "",
 ) -> tuple[int, str, str]:
     if not shutil.which("docker"):
         return 2, "", "docker не найден"
@@ -69,12 +94,24 @@ def curl_client_path(
         return 2, "", "curl не найден на хосте VPS"
     if not shutil.which("nsenter"):
         return 2, "", "nsenter не найден на хосте VPS"
-    extra = " ".join(extra_args or [])
-    # pref 90 < 101/102: весь исходящий трафик теста идёт в table 200 (как VPN-клиенты → S-UI)
+
+    from urllib.parse import urlparse
+
+    host = urlparse(url).hostname or ""
+    port = urlparse(url).port or (443 if url.startswith("https") else 80)
+
+    resolve_args: list[str] = list(extra_args or [])
+    if force_resolve_ip:
+        resolve_args = ["--resolve", f"{host}:{port}:{force_resolve_ip}", *resolve_args]
+    elif host:
+        ips = resolve_client_path(awg_container, host)
+        if ips:
+            resolve_args = ["--resolve", f"{host}:{port}:{ips[0]}", *resolve_args]
+
+    extra = " ".join(resolve_args)
     script = (
-        "ip rule add pref 90 from all lookup 200 2>/dev/null || true; "
-        "trap 'ip rule del pref 90 lookup 200 2>/dev/null || true' EXIT; "
-        f"curl -4 -sS --max-time {int(timeout)} -A {_sh_quote(UA)} {extra} {_sh_quote(url)}"
+        _client_path_prefix()
+        + f"curl -4 -sS --max-time {int(timeout)} -A {_sh_quote(UA)} {extra} {_sh_quote(url)}"
     )
     r = _nsenter(awg_container, script, timeout=timeout + 15)
     return r.returncode, r.stdout, r.stderr
