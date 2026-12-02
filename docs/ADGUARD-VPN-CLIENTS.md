@@ -40,3 +40,11 @@ kaskad routing install --reset-rules # перезаписать sing-box DNS-п�
 ```
 
 Проверка маршрутизации: `kaskad routing test`.
+
+## Встроенные user rules (Kaskad)
+
+При `kaskad adguard install` / `adguard apply` / `adguard restart` в конфиг AdGuard (шаблон или merge в существующий том) добавляется правило:
+
+- блок `*._dns-sd._udp.*.in-addr.arpa` — шум Apple Bonjour / DNS-SD с VPN-клиентов (на домашний AirPlay не влияет).
+
+Обновление после `kaskad update`: `kaskad adguard restart`.

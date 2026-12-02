@@ -82,6 +82,42 @@ pathlib.Path(out_path).write_text(rendered, encoding="utf-8", newline="\n")
 PY
 }
 
+# Встроенные user_rules (новые установки — из шаблона; существующие — merge в том conf).
+adguard_sync_user_rules() {
+    adguard_is_enabled || return 0
+    command -v docker &>/dev/null || return 0
+
+    local has_conf tmp merged changed="" vol="$KASKAD_ADGUARD_CONF_VOLUME"
+    has_conf=$(docker run --rm -v "${vol}:/conf:ro" alpine:3.20 \
+        sh -c 'test -f /conf/AdGuardHome.yaml && echo 1 || echo 0' 2>/dev/null || echo "0")
+    [[ "$has_conf" == "1" ]] || return 0
+
+    tmp=$(mktemp)
+    merged="${tmp}.merged"
+    docker run --rm -v "${vol}:/conf:ro" alpine:3.20 cat /conf/AdGuardHome.yaml >"$tmp" 2>/dev/null || {
+        rm -f "$tmp"
+        return 0
+    }
+
+    py3_cmd "${KASKAD_HOME}/lib/adguard_user_rules.py" merge --in "$tmp" --out "$merged" --print-changed \
+        | tr -d '[:space:]' >"${tmp}.chg" || {
+        rm -f "$tmp" "$merged" "${tmp}.chg"
+        return 0
+    }
+    changed=$(cat "${tmp}.chg" 2>/dev/null || echo "0")
+
+    if [[ "$changed" == "1" ]]; then
+        docker run --rm \
+            -v "${vol}:/conf" \
+            -v "${merged}:/patch/AdGuardHome.yaml:ro" \
+            alpine:3.20 sh -c 'cp /patch/AdGuardHome.yaml /conf/AdGuardHome.yaml && chmod 600 /conf/AdGuardHome.yaml'
+        log_info "AdGuard Home: применено user rule — блок DNS-SD (*._dns-sd._udp.*.in-addr.arpa)."
+        ADGUARD_USER_RULES_CHANGED=1
+    fi
+
+    rm -f "$tmp" "$merged" "${tmp}.chg"
+}
+
 adguard_seed_conf_if_missing() {
     ensure_adguard_docker_volumes
 
@@ -144,12 +180,18 @@ adguard_apply() {
 
     adguard_render_configs
     adguard_seed_conf_if_missing
+    ADGUARD_USER_RULES_CHANGED=0
+    adguard_sync_user_rules
 
     log_info "Запускаю AdGuard Home (${KASKAD_ADGUARD_CONTAINER})..."
     (
         cd "$ADGUARD_RUNTIME_DIR"
         docker_compose_cmd up -d --remove-orphans
     )
+
+    if [[ "${ADGUARD_USER_RULES_CHANGED:-0}" == "1" ]] && adguard_is_running; then
+        (cd "$ADGUARD_RUNTIME_DIR" && docker_compose_cmd restart) >/dev/null 2>&1 || true
+    fi
 
     local ip
     ip=$(adguard_get_internal_ip)

@@ -101,7 +101,9 @@ filters:
     name: AdGuard Russian filter
     id: 2
 whitelist_filters: []
-user_rules: []
+user_rules:
+  - '! Kaskad: DNS-SD in-addr.arpa (Bonjour / Apple, шум с VPN-клиентов)'
+  - '/^.*\._dns-sd\._udp\.[0-9.]+\.in-addr\.arpa$/'
 dhcp:
   enabled: false
   interface_name: ""
