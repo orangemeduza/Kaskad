@@ -131,9 +131,13 @@ def curl_client_path(
 
 def parse_gemini(html: str) -> dict[str, object]:
     out: dict[str, object] = {"ok": False}
+    low = html.lower()
+    out["sorry_captcha"] = (
+        "our systems have detected unusual traffic" in low
+        or ("<title>sorry" in low and "google.com/sorry" in low)
+    )
     m = re.search(r"window\.WIZ_global_data\s*=\s*(\{.*?\});", html, re.S)
     if not m:
-        low = html.lower()
         out["error"] = "нет WIZ_global_data в ответе"
         out["blocked_phrase"] = any(
             x in low for x in ("not available in your country", "not supported", "unavailable in your")
@@ -148,7 +152,6 @@ def parse_gemini(html: str) -> dict[str, object]:
     out["FL1an"] = d.get("FL1an")
     out["rtQCxc"] = d.get("rtQCxc")
     out["ok"] = True
-    low = html.lower()
     out["blocked_phrase"] = any(
         x in low for x in ("not available in your country", "not supported", "unavailable in your")
     )
@@ -209,6 +212,8 @@ def parse_trace(text: str) -> dict[str, str]:
 
 def gemini_region_verdict(parsed: dict[str, object]) -> tuple[str, str]:
     """Возвращает (status, message): PASS | WARN | FAIL."""
+    if parsed.get("sorry_captcha"):
+        return "FAIL", "Google вернул /sorry (unusual traffic / капча 429) — смените WARP_GOOGLE_PEER_HOST"
     if parsed.get("blocked_phrase"):
         return "FAIL", "в HTML признаки «регион не поддерживается»"
     if not parsed.get("ok"):
@@ -217,7 +222,11 @@ def gemini_region_verdict(parsed: dict[str, object]) -> tuple[str, str]:
     mj = parsed.get("MuJWjd")
     fl = parsed.get("FL1an")
     if rt == -180:
-        return "FAIL", "rtQCxc=-180 (Google маркирует egress как RU/МСК)"
+        return (
+            "FAIL",
+            "rtQCxc=-180 (Google маркирует egress WARP как RU; часто префикс 2a09:bac1:… — смените "
+            "WARP_GOOGLE_PEER_HOST, напр. 188.114.99.1 или 188.114.98.1, затем kaskad routing provision)",
+        )
     if mj is False:
         return "FAIL", "MuJWjd=False (Gemini недоступен в этом регионе)"
     if fl is False:

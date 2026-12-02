@@ -32,9 +32,21 @@ except ImportError:
     )
 
 try:
-    from gemini_region_check import cmd_test_gemini_regions
+    from gemini_region_check import (
+        GEMINI_URL,
+        cmd_test_gemini_regions,
+        curl_client_path,
+        gemini_region_verdict,
+        parse_gemini,
+    )
 except ImportError:
-    from lib.gemini_region_check import cmd_test_gemini_regions  # type: ignore[no-redef]
+    from lib.gemini_region_check import (  # type: ignore[no-redef]
+        GEMINI_URL,
+        cmd_test_gemini_regions,
+        curl_client_path,
+        gemini_region_verdict,
+        parse_gemini,
+    )
 
 CF_WARP_API_BASE = "https://api.cloudflareclient.com/v0a2158"
 CF_DEFAULT_PUBKEY = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
@@ -1025,7 +1037,7 @@ def cmd_provision_sui(args: argparse.Namespace) -> int:
             return rc
         google_env = env_read_all(warp_google_env_file)
     if not google_env.get("WARP_GOOGLE_PEER_HOST"):
-        env_write_updates(warp_google_env_file, {"WARP_GOOGLE_PEER_HOST": "162.159.192.1"})
+        env_write_updates(warp_google_env_file, {"WARP_GOOGLE_PEER_HOST": "188.114.99.1"})
         google_env = env_read_all(warp_google_env_file)
 
     db_mount = _docker_volume_mountpoint("kaskad_sui_db")
@@ -1254,6 +1266,77 @@ def cmd_test_outbounds(args: argparse.Namespace) -> int:
     return 0
 
 
+WARP_GOOGLE_PEER_CANDIDATES: list[tuple[str, int]] = [
+    ("188.114.99.1", 500),
+    ("188.114.99.1", 2408),
+    ("188.114.98.1", 500),
+    ("188.114.98.1", 2408),
+    ("188.114.96.1", 2408),
+    ("188.114.97.1", 2408),
+    ("162.159.193.1", 2408),
+    ("162.159.195.1", 2408),
+    ("162.159.192.1", 2408),
+]
+
+
+def cmd_test_gemini_with_fix(args: argparse.Namespace) -> int:
+    rc = cmd_test_gemini_regions(args)
+    if rc == 0 or not getattr(args, "fix_peer", False):
+        return rc
+
+    env_file = (getattr(args, "env_file", "") or "").strip()
+    sui_url = (getattr(args, "sui_url", "") or "").strip()
+    if not env_file or not sui_url:
+        print("WARN: --fix-peer требует --env-file и --sui-url", file=sys.stderr)
+        return rc
+
+    warp_google_env_file = (getattr(args, "warp_google_env_file", "") or "").strip() or _default_warp_google_env_file(
+        env_file
+    )
+    env = env_read_all(env_file)
+    genv = env_read_all(warp_google_env_file)
+    if not genv.get("WARP_PRIVATE_KEY"):
+        print(f"WARN: {warp_google_env_file} не содержит WARP_PRIVATE_KEY", file=sys.stderr)
+        return rc
+
+    user = env.get("SUI_USER") or "admin"
+    password = env.get("SUI_PLAIN_PASSWORD") or env.get("SUI_PASSWORD") or "admin"
+    client = SuiClient(sui_url, user, password)
+    client.wait_and_login(retries=5)
+
+    cur_peer = genv.get("WARP_GOOGLE_PEER_HOST", "")
+    cur_port = int(genv.get("WARP_ENDPOINT_PORT", "2408") or "2408")
+    ordered = [c for c in WARP_GOOGLE_PEER_CANDIDATES if c != (cur_peer, cur_port)] + [(cur_peer, cur_port)]
+
+    awg = args.awg_container.strip() or "amneziawg-ui"
+    print("")
+    print("=== Автоподбор чистого WARP peer для warp-google (--fix-peer) ===")
+    for peer, port in ordered:
+        if not peer:
+            continue
+        genv_try = dict(genv)
+        genv_try["WARP_ENDPOINT_PORT"] = str(port)
+        ep_obj = build_warp_google_endpoint(genv_try, peer_host=peer)
+        data = client.load_all()
+        _upsert_object(client, "endpoints", data.get("endpoints", []), ep_obj)
+        time.sleep(2.5)
+        c_rc, html, _ = curl_client_path(awg, GEMINI_URL, timeout=14)
+        parsed = parse_gemini(html) if c_rc == 0 else {"ok": False, "error": f"curl rc={c_rc}"}
+        st, msg = gemini_region_verdict(parsed)
+        print(f"  [{peer}:{port}] -> {st}: {msg}", flush=True)
+        if st == "PASS":
+            env_write_updates(
+                warp_google_env_file,
+                {"WARP_GOOGLE_PEER_HOST": peer, "WARP_ENDPOINT_PORT": str(port)},
+            )
+            print(f"  Сохранён рабочий peer: {peer}:{port} ({warp_google_env_file})")
+            print("")
+            return cmd_test_gemini_regions(args)
+
+    print("FAIL: не удалось подобрать WARP peer без rtQCxc=-180/sorry", file=sys.stderr)
+    return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Kaskad S-UI & WARP provisioner")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1294,7 +1377,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_gemini = sub.add_parser("test-gemini-regions")
     p_gemini.add_argument("--awg-container", default="amneziawg-ui")
     p_gemini.add_argument("--skip-doh-sim", action="store_true")
-    p_gemini.set_defaults(func=cmd_test_gemini_regions)
+    p_gemini.add_argument("--fix-peer", action="store_true", help="При FAIL подобрать другой WARP peer для warp-google")
+    p_gemini.add_argument("--env-file", default="")
+    p_gemini.add_argument("--warp-google-env-file", default="")
+    p_gemini.add_argument("--sui-url", default="")
+    p_gemini.set_defaults(func=cmd_test_gemini_with_fix)
 
     return p
 

@@ -616,9 +616,16 @@ routing_test_gemini_cli() {
     docker ps --format '{{.Names}}' | grep -qx "${KASKAD_AWG_CONTAINER}" \
         || die "Контейнер ${KASKAD_AWG_CONTAINER} не запущен."
 
+    local api_url
+    api_url=$(routing_internal_api_url)
+
     echo ""
     py3_cmd "${KASKAD_HOME}/lib/routing_provision.py" test-gemini-regions \
-        --awg-container "${KASKAD_AWG_CONTAINER}"
+        --awg-container "${KASKAD_AWG_CONTAINER}" \
+        --env-file "$ROUTING_ENV_FILE" \
+        --warp-google-env-file "$WARP_GOOGLE_ENV_FILE" \
+        --sui-url "$api_url" \
+        "$@"
 }
 
 routing_test_cli() {
@@ -1079,7 +1086,7 @@ routing_cli() {
             routing_test_cli
             ;;
         test-gemini|test-gemini-regions|gemini)
-            routing_test_gemini_cli
+            routing_test_gemini_cli "$@"
             ;;
         status)
             routing_print_summary

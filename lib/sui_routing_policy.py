@@ -40,6 +40,13 @@ GEMINI_DOMAIN_SUFFIXES = [
     "idx.dev",
     "jules.google.com",
     "opal.withgoogle.com",
+    # Один egress с gemini (иначе /sorry/index и капча идут через warp-out → bac1≠bac5)
+    "www.google.com",
+    "accounts.google.com",
+    "ogs.google.com",
+    "consent.google.com",
+    "apis.google.com",
+    "recaptcha.net",
 ]
 
 # Точные хосты Gemini для route-options override_address:
@@ -64,6 +71,12 @@ GEMINI_OVERRIDE_DOMAINS = [
     "ai.google.dev",
     "deepmind.google",
     "jules.google.com",
+    "www.google.com",
+    "accounts.google.com",
+    "ogs.google.com",
+    "consent.google.com",
+    "apis.google.com",
+    "recaptcha.net",
 ]
 
 GEMINI_RULE_SETS = ["geosite-google-gemini"]
@@ -88,7 +101,7 @@ GOOGLE_OTHER_SUFFIXES = [
     "withgoogle.com",
     "abc.xyz",
     "dns.google",
-    "recaptcha.net",
+    # recaptcha.net — в GEMINI (sorry/капча); не дублировать здесь первичный маршрут
     "chromium.org",
     "appspot.com",
     "firebaseio.com",
@@ -537,7 +550,7 @@ def build_warp_google_endpoint(env: dict[str, str], *, peer_host: str | None = N
     raw_port = env.get("WARP_ENDPOINT_PORT", str(CF_DEFAULT_PORT)).strip()
     warp_port = int(raw_port) if raw_port.isdigit() and int(raw_port) > 0 else CF_DEFAULT_PORT
 
-    peer = peer_host or env.get("WARP_GOOGLE_PEER_HOST", "162.159.192.1")
+    peer = peer_host or env.get("WARP_GOOGLE_PEER_HOST", "188.114.99.1")
 
     return {
         "type": "wireguard",
