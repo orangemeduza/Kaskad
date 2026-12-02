@@ -81,7 +81,21 @@ GEMINI_OVERRIDE_DOMAINS = [
 
 GEMINI_RULE_SETS = ["geosite-google-gemini"]
 
-# Остальной Google (Поиск, YouTube, Play, …) — warp-out
+# YouTube — по умолчанию direct (IP VPS = стабильный GL=RU без рекламы и на полной скорости)
+YOUTUBE_DOMAIN_SUFFIXES = [
+    "youtube.com",
+    "youtu.be",
+    "yt.be",
+    "googlevideo.com",
+    "ytimg.com",
+    "youtube-nocookie.com",
+    "ggpht.com",
+    "youtubei.googleapis.com",
+]
+
+YOUTUBE_RULE_SETS = ["geosite-youtube"]
+
+# Остальной Google (Поиск, Play, …) — warp-out
 GOOGLE_OTHER_SUFFIXES = [
     "google.com",
     "google.nl",
@@ -90,7 +104,6 @@ GOOGLE_OTHER_SUFFIXES = [
     "gstatic.com",
     "googleusercontent.com",
     "goog",
-    "ggpht.com",
     "1e100.net",
     "gvt1.com",
     "gvt2.com",
@@ -105,20 +118,14 @@ GOOGLE_OTHER_SUFFIXES = [
     "chromium.org",
     "appspot.com",
     "firebaseio.com",
-    "youtube.com",
-    "youtu.be",
-    "googlevideo.com",
-    "ytimg.com",
-    "youtube-nocookie.com",
 ]
 
 GOOGLE_OTHER_RULE_SETS = [
     "geosite-google",
-    "geosite-youtube",
     "geosite-google-play",
 ]
 
-ALL_GOOGLE_DNS_SUFFIXES = GEMINI_DOMAIN_SUFFIXES + GOOGLE_OTHER_SUFFIXES
+ALL_GOOGLE_DNS_SUFFIXES = GEMINI_DOMAIN_SUFFIXES + YOUTUBE_DOMAIN_SUFFIXES + GOOGLE_OTHER_SUFFIXES
 
 RU_DOMAIN_SUFFIXES = [
     ".ru",
@@ -237,7 +244,7 @@ def ensure_extra_warp_rules(db_dir: str, template_path: str) -> None:
 
 
 def _google_quic_reject_rule_sets() -> list[str]:
-    return GEMINI_RULE_SETS + GOOGLE_OTHER_RULE_SETS + ["geoip-google"]
+    return GEMINI_RULE_SETS + YOUTUBE_RULE_SETS + GOOGLE_OTHER_RULE_SETS + ["geoip-google"]
 
 
 def build_vpn_routing_sui_config(
@@ -245,6 +252,7 @@ def build_vpn_routing_sui_config(
     ai_outbound_tag: str | None = None,
     ru_outbound_tag: str = "warp-out",
     gemini_outbound_tag: str = "warp-google",
+    youtube_outbound_tag: str = "direct",
     google_outbound_tag: str = "warp-out",
     block_doh_dot: bool = False,
     adguard_server: str | None = None,
@@ -370,7 +378,7 @@ def build_vpn_routing_sui_config(
             },
             {
                 "query_type": ["A"],
-                "rule_set": GEMINI_RULE_SETS + GOOGLE_OTHER_RULE_SETS,
+                "rule_set": GEMINI_RULE_SETS + YOUTUBE_RULE_SETS + GOOGLE_OTHER_RULE_SETS,
                 "server": "fakeip-google",
             },
             {
@@ -381,7 +389,7 @@ def build_vpn_routing_sui_config(
             },
             {
                 "query_type": ["AAAA", "HTTPS"],
-                "rule_set": GEMINI_RULE_SETS + GOOGLE_OTHER_RULE_SETS,
+                "rule_set": GEMINI_RULE_SETS + YOUTUBE_RULE_SETS + GOOGLE_OTHER_RULE_SETS,
                 "action": "predefined",
                 "rcode": "NOERROR",
             },
@@ -495,6 +503,20 @@ def build_vpn_routing_sui_config(
             },
             {"action": "route", "domain_suffix": GEMINI_DOMAIN_SUFFIXES, "outbound": gemini_outbound_tag},
             {"action": "route", "rule_set": GEMINI_RULE_SETS, "outbound": gemini_outbound_tag},
+            {
+                "action": "resolve",
+                "server": "cf-direct",
+                "strategy": "ipv4_only" if youtube_outbound_tag == "direct" else "prefer_ipv6",
+                "domain_suffix": YOUTUBE_DOMAIN_SUFFIXES,
+            },
+            {
+                "action": "resolve",
+                "server": "cf-direct",
+                "strategy": "ipv4_only" if youtube_outbound_tag == "direct" else "prefer_ipv6",
+                "rule_set": YOUTUBE_RULE_SETS,
+            },
+            {"action": "route", "domain_suffix": YOUTUBE_DOMAIN_SUFFIXES, "outbound": youtube_outbound_tag},
+            {"action": "route", "rule_set": YOUTUBE_RULE_SETS, "outbound": youtube_outbound_tag},
             {
                 "action": "resolve",
                 "server": "cf-direct",
